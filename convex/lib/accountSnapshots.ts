@@ -14,6 +14,12 @@ export type AccountSnapshotPosition = {
   previousValue?: number;
 };
 
+/**
+ * How a snapshot that was not captured on its own day was reconstructed.
+ * Absent on snapshots written by the daily sync.
+ */
+export type AccountSnapshotSource = "price_history" | "carried_forward";
+
 export type AccountSnapshotPayload = {
   schemaVersion: typeof ACCOUNT_SNAPSHOT_SCHEMA_VERSION;
   accountRecordId: string;
@@ -23,6 +29,7 @@ export type AccountSnapshotPayload = {
   positions: AccountSnapshotPosition[];
   totalValue: number;
   totalCostBasis: number;
+  source?: AccountSnapshotSource;
 };
 
 export type PortfolioSnapshotHistoryPoint = {
@@ -119,6 +126,7 @@ export function createAccountSnapshotPayload(args: {
   date: string;
   capturedAt: number;
   positions: AccountSnapshotPosition[];
+  source?: AccountSnapshotSource;
 }): AccountSnapshotPayload {
   const positions = [...args.positions].sort(
     (a, b) =>
@@ -137,6 +145,7 @@ export function createAccountSnapshotPayload(args: {
       (sum, position) => sum + position.costBasis,
       0,
     ),
+    ...(args.source === undefined ? {} : { source: args.source }),
   };
 }
 
@@ -170,6 +179,9 @@ export function parseAccountSnapshotPayload(
     ),
     totalValue: value.totalValue,
     totalCostBasis: value.totalCostBasis,
+    ...(value.source === "price_history" || value.source === "carried_forward"
+      ? { source: value.source }
+      : {}),
   };
 }
 

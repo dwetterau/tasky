@@ -21,11 +21,19 @@ import {
   type AccountSnapshotPosition,
 } from "./lib/accountSnapshots";
 import { isCashEquivalentTicker } from "./lib/cashEquivalents";
+import {
+  fillSnapshotGap,
+  findSnapshotGaps,
+  planPriceHistoryBackfill,
+  type BackfillPosition,
+  type PriceHistoryRow,
+} from "./lib/snapshotBackfill";
 import type { Id } from "./_generated/dataModel";
 
 const POSITIONS_TABLE = "Positions";
 const INVESTMENT_ACCOUNTS_TABLE = "Investment Accounts";
 const ACCOUNT_SNAPSHOTS_TABLE = "Account Snapshots";
+const PRICE_HISTORY_TABLE = "Price History";
 const ALPACA_BASE_URL = "https://data.alpaca.markets/v2";
 const AIRTABLE_BATCH_SIZE = 10;
 const AIRTABLE_THROTTLE_MS = 220;
@@ -1745,5 +1753,225 @@ export const backfillSnapshot = internalAction({
       throw new Error("Backfill date must use YYYY-MM-DD");
     }
     return await syncPortfolioForUser(ctx, userId, date);
+  },
+});
+
+const snapshotBackfillResult = v.object({
+  written: v.boolean(),
+  priceHistory: v.object({
+    snapshots: v.number(),
+    accounts: v.number(),
+    firstDate: v.union(v.string(), v.null()),
+    lastDate: v.union(v.string(), v.null()),
+    rowsWithoutPosition: v.number(),
+  }),
+  gaps: v.object({
+    snapshots: v.number(),
+    dates: v.array(v.string()),
+  }),
+  created: v.number(),
+  updated: v.number(),
+});
+
+/**
+ * Reconstructs snapshots for days the daily sync never captured: days before
+ * an account's first snapshot that the Price History table covers, and short
+ * holes between captured days. Existing snapshots are never changed.
+ *
+ * Reports what it would store unless `write` is true. Narrow a long run with
+ * `startDate` and `endDate`.
+ */
+export const backfillSnapshots = internalAction({
+  args: {
+    userId: v.string(),
+    write: v.optional(v.boolean()),
+    startDate: v.optional(v.string()),
+    endDate: v.optional(v.string()),
+    maxGapDays: v.optional(v.number()),
+  },
+  returns: snapshotBackfillResult,
+  handler: async (ctx, args) => {
+    for (const date of [args.startDate, args.endDate]) {
+      if (date !== undefined && !isValidIsoDate(date)) {
+        throw new Error("Backfill dates must use YYYY-MM-DD");
+      }
+    }
+    const [apiKey, baseId] = await Promise.all([
+      getCredential(ctx, args.userId, portfolioCredentialTypes.airtableApiKey),
+      getCredential(ctx, args.userId, portfolioCredentialTypes.airtableBaseId),
+    ]);
+    if (!apiKey || !baseId) {
+      throw new Error("Portfolio credentials are unavailable");
+    }
+    const alpacaCredentials = getAlpacaCredentials();
+    if (!alpacaCredentials) {
+      throw new Error("Alpaca credentials are unavailable");
+    }
+    const credentials = { apiKey, baseId };
+    const inRange = (date: string) =>
+      (args.startDate === undefined || date >= args.startDate) &&
+      (args.endDate === undefined || date <= args.endDate);
+
+    const positionRecords = await fetchAirtableRecords({
+      ...credentials,
+      table: POSITIONS_TABLE,
+      params: new URLSearchParams(),
+    });
+    const positions: BackfillPosition[] = positionRecords.flatMap((record) => {
+      const accountRecordIds = linkedRecordIds(record.fields.Account);
+      if (accountRecordIds.length !== 1) return [];
+      const holding = calculateHolding(record);
+      return [
+        {
+          positionRecordId: record.id,
+          accountRecordId: accountRecordIds[0]!,
+          ticker: holding.ticker,
+          name: holding.companyName,
+          quantity: holding.shares,
+          costBasis: holding.costBasis,
+        },
+      ];
+    });
+    const positionIds = new Set(
+      positions.map((position) => position.positionRecordId),
+    );
+
+    const historyRecords = await fetchAirtableRecords({
+      ...credentials,
+      table: PRICE_HISTORY_TABLE,
+      params: new URLSearchParams(),
+    });
+    let rowsWithoutPosition = 0;
+    const rows: PriceHistoryRow[] = historyRecords.flatMap((record) => {
+      const linked = linkedRecordIds(record.fields.Position);
+      const date = asString(record.fields.Date);
+      if (linked.length !== 1 || !positionIds.has(linked[0]!)) {
+        rowsWithoutPosition += 1;
+        return [];
+      }
+      if (!isValidIsoDate(date)) return [];
+      return [
+        {
+          positionRecordId: linked[0]!,
+          date,
+          closePrice: asNumber(record.fields["Close Price"]),
+          quantity: asNumber(record.fields.Quantity),
+        },
+      ];
+    });
+
+    const { snapshots: existing } = await fetchAccountSnapshotPayloads(
+      credentials,
+      "0000-01-01",
+    );
+    const firstSnapshotDateByAccount = new Map<string, string>();
+    for (const snapshot of existing) {
+      const first = firstSnapshotDateByAccount.get(snapshot.accountRecordId);
+      if (first === undefined || snapshot.date < first) {
+        firstSnapshotDateByAccount.set(snapshot.accountRecordId, snapshot.date);
+      }
+    }
+
+    // A position's cost basis as first captured is a better guide to the past
+    // than today's, which is zero for anything sold since.
+    const firstCaptured = new Map<
+      string,
+      { date: string; quantity: number; costBasis: number }
+    >();
+    for (const snapshot of existing) {
+      for (const position of snapshot.positions) {
+        const known = firstCaptured.get(position.positionRecordId);
+        if (position.quantity > 0 && (!known || snapshot.date < known.date)) {
+          firstCaptured.set(position.positionRecordId, {
+            date: snapshot.date,
+            quantity: position.quantity,
+            costBasis: position.costBasis,
+          });
+        }
+      }
+    }
+    const basisPositions = positions.map((position) => {
+      const captured = firstCaptured.get(position.positionRecordId);
+      return captured
+        ? {
+            ...position,
+            quantity: captured.quantity,
+            costBasis: captured.costBasis,
+          }
+        : position;
+    });
+
+    const capturedAt = Date.now();
+    const accountNames = await getInvestmentAccountNames(
+      credentials,
+      new Set(positions.map((position) => position.accountRecordId)),
+    );
+    const fromHistory = planPriceHistoryBackfill({
+      rows,
+      positions: basisPositions,
+      accountNames,
+      firstSnapshotDateByAccount,
+      capturedAt,
+      startDate: args.startDate,
+      endDate: args.endDate,
+    });
+
+    const gaps = findSnapshotGaps(existing, args.maxGapDays ?? 5).filter(
+      (gap) => inRange(gap.date),
+    );
+    const gapDates = [...new Set(gaps.map((gap) => gap.date))];
+    const fromGaps: AccountSnapshotPayload[] = [];
+    for (const date of gapDates) {
+      const dayGaps = gaps.filter((gap) => gap.date === date);
+      const tickers = [
+        ...new Set(
+          dayGaps.flatMap((gap) =>
+            gap.previous.positions
+              .map((position) => position.ticker.trim().toUpperCase())
+              .filter(Boolean),
+          ),
+        ),
+      ];
+      const { prices } = await fetchLatestPrices(
+        tickers,
+        date,
+        alpacaCredentials,
+      );
+      for (const gap of dayGaps) {
+        fromGaps.push(fillSnapshotGap(gap, prices, capturedAt));
+      }
+    }
+
+    let created = 0;
+    let updated = 0;
+    if (args.write === true) {
+      const byDate = new Map<string, AccountSnapshotPayload[]>();
+      for (const payload of [...fromHistory, ...fromGaps]) {
+        byDate.set(payload.date, [...(byDate.get(payload.date) ?? []), payload]);
+      }
+      for (const date of [...byDate.keys()].sort()) {
+        const result = await upsertAccountSnapshots(
+          credentials,
+          byDate.get(date)!,
+        );
+        created += result.created;
+        updated += result.updated;
+      }
+    }
+
+    return {
+      written: args.write === true,
+      priceHistory: {
+        snapshots: fromHistory.length,
+        accounts: new Set(fromHistory.map((payload) => payload.accountRecordId))
+          .size,
+        firstDate: fromHistory[0]?.date ?? null,
+        lastDate: fromHistory.at(-1)?.date ?? null,
+        rowsWithoutPosition,
+      },
+      gaps: { snapshots: fromGaps.length, dates: gapDates },
+      created,
+      updated,
+    };
   },
 });
