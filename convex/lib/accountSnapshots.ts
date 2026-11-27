@@ -18,7 +18,16 @@ export type AccountSnapshotPosition = {
  * How a snapshot that was not captured on its own day was reconstructed.
  * Absent on snapshots written by the daily sync.
  */
-export type AccountSnapshotSource = "price_history" | "carried_forward";
+export type AccountSnapshotSource =
+  | "price_history"
+  | "carried_forward"
+  | "statement";
+
+const SNAPSHOT_SOURCES: readonly string[] = [
+  "price_history",
+  "carried_forward",
+  "statement",
+];
 
 export type AccountSnapshotPayload = {
   schemaVersion: typeof ACCOUNT_SNAPSHOT_SCHEMA_VERSION;
@@ -179,8 +188,9 @@ export function parseAccountSnapshotPayload(
     ),
     totalValue: value.totalValue,
     totalCostBasis: value.totalCostBasis,
-    ...(value.source === "price_history" || value.source === "carried_forward"
-      ? { source: value.source }
+    ...(typeof value.source === "string" &&
+    SNAPSHOT_SOURCES.includes(value.source)
+      ? { source: value.source as AccountSnapshotSource }
       : {}),
   };
 }
