@@ -137,11 +137,14 @@ function renderPortfolioHistory(data: NamedPortfolio) {
 }
 
 // A plain link per panel: the panel on screen is the selected portfolio, so
-// the link needs no script to follow the tabs.
+// the link follows the tabs without any script.
 function detailLink(data: NamedPortfolio, context: RenderContext) {
   const url = new URL("/portfolio", context.taskyOrigin);
   url.searchParams.set("portfolio", data.id);
   url.searchParams.set("view", "time");
+  // The history chart opens on 3M, which Tasky shows in detail as 1M; the
+  // page script moves this along when another range is picked.
+  url.searchParams.set("range", "1m");
   return safeLink(url.toString(), context.taskyOrigin);
 }
 
@@ -186,7 +189,7 @@ function renderPortfolio(data: NamedPortfolio, context: RenderContext) {
     ${renderPortfolioHistory(data)}
     <div class="holdings-heading">
       <h3 class="section-label">Holdings</h3>
-      <a class="portfolio-detail-link" href="${detailLink(data, context)}">Live detail →</a>
+      <a class="portfolio-detail-link" data-portfolio-detail href="${detailLink(data, context)}">Live detail →</a>
     </div>
     ${holdings.length
       ? `<div class="portfolio-table-scroll">

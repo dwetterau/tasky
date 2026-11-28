@@ -1625,6 +1625,18 @@ export const browserScript = `
         ". Use the arrow keys to inspect daily values.",
     );
     figure.dataset.historyRange = requestedRange;
+    // Keep the detail link on the same range; Tasky has no detailed 3M view.
+    const detail = figure
+      .closest("[data-portfolio-panel]")
+      ?.querySelector("[data-portfolio-detail]");
+    if (detail instanceof HTMLAnchorElement) {
+      const url = new URL(detail.href);
+      url.searchParams.set(
+        "range",
+        requestedRange === "3m" ? "1m" : requestedRange,
+      );
+      detail.href = url.href;
+    }
     figure
       .querySelectorAll("[data-portfolio-history-range]")
       .forEach((button) => {
