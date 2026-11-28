@@ -1033,6 +1033,13 @@ summary {
 .portfolio-table[data-expanded="false"] tbody tr:nth-child(n + 6) {
   display: none;
 }
+.portfolio-detail-link {
+  color: var(--accent);
+  font:
+    10px system-ui,
+    sans-serif;
+  white-space: nowrap;
+}
 .portfolio-expand,
 .expense-expand {
   margin-top: 10px;

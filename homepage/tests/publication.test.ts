@@ -504,6 +504,10 @@ describe("durable ingestion and publication", () => {
       'class="module module-supporting module-portfolio"',
     );
     expect(edition!.html).toContain("$1,250");
+    // A plain link to the same portfolio's detail view, with no script.
+    expect(edition!.html).toMatch(
+      /class="portfolio-detail-link" href="https:\/\/[^"]+\/portfolio\?portfolio=[^"&]+&amp;view=time"/,
+    );
     expect(edition!.html).toContain(
       'data-portfolio-total-redacted aria-label="Portfolio total hidden">••••••</span>',
     );

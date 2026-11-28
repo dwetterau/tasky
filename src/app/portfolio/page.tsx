@@ -308,16 +308,42 @@ function LoadingState() {
   );
 }
 
+/**
+ * Where a link into this page asked to start: ?portfolio=<id or "all">,
+ * ?view=map|bars|time and ?range=1d|1w|1m|3m|ytd|total. Only read once, on
+ * the client; this component never renders on the server.
+ */
+function readLinkTarget() {
+  const params = new URLSearchParams(window.location.search);
+  const portfolio = params.get("portfolio");
+  const view = CHART_VIEWS.find(
+    (option) => option.value === params.get("view"),
+  );
+  const range = HORIZONS.find((option) => option.value === params.get("range"));
+  return {
+    portfolioId: portfolio && portfolio !== "all" ? portfolio : null,
+    view: view?.value ?? null,
+    horizon: range?.value ?? null,
+  };
+}
+
 function PortfolioContent() {
+  const [linkTarget] = useState(readLinkTarget);
   const portfolios = useQuery(api.portfolios.list);
   const getSnapshot = useAction(api.portfolio.getSnapshot);
   const getHistory = useAction(api.portfolio.getSnapshotHistory);
   const syncPortfolio = useAction(api.portfolio.syncPortfolio);
-  const [scopeMode, setScopeMode] = useState<ScopeMode>("all");
-  const [singleId, setSingleId] = useState<string | null>(null);
+  const [scopeMode, setScopeMode] = useState<ScopeMode>(
+    linkTarget.portfolioId ? "single" : "all",
+  );
+  const [singleId, setSingleId] = useState<string | null>(
+    linkTarget.portfolioId,
+  );
   const [customIds, setCustomIds] = useState<Set<string>>(() => new Set());
-  const [horizon, setHorizon] = useState<Horizon>("1d");
-  const [chartView, setChartView] = useState<ChartView>("map");
+  const [horizon, setHorizon] = useState<Horizon>(linkTarget.horizon ?? "1d");
+  const [chartView, setChartView] = useState<ChartView>(
+    linkTarget.view ?? "map",
+  );
   const [overTimeView, setOverTimeView] = useState<OverTimeView>("detailed");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [history, setHistory] = useState<History | null>(null);
