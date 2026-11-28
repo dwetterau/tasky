@@ -10,6 +10,7 @@ import {
   type CalendarDay,
   type IntradayBar,
 } from "./lib/intradayQuotes";
+import { buildPriceWindow, newYorkTime } from "./lib/priceWindow";
 
 const ALPACA_STOCKS_URL = "https://data.alpaca.markets/v2/stocks";
 const MAX_TICKERS = 150;
@@ -39,26 +40,31 @@ async function alpacaGet<T>(
   return (await response.json()) as T;
 }
 
-// Market hours for a date never change once the day has started, so one
-// lookup per date is enough for as long as this isolate lives.
-const calendarCache = new Map<string, CalendarDay>();
+type CalendarEntry = CalendarDay & { date?: string };
+
+// Market hours for past and current dates never change, so one lookup per
+// range is enough for as long as this isolate lives.
+const calendarCache = new Map<string, CalendarEntry[]>();
 
 /**
- * The day's real trading hours, so early closes are not drawn as full days.
- * The calendar lives on the trading API, which is keyed by account type.
+ * The market's real trading days and hours, so holidays are skipped and early
+ * closes are not drawn as full days. The calendar lives on the trading API,
+ * which is keyed by account type.
  */
-async function fetchCalendarDay(
-  date: string,
+async function fetchCalendar(
+  start: string,
+  end: string,
   credentials: AlpacaCredentials,
-): Promise<CalendarDay | null> {
-  const cached = calendarCache.get(date);
+): Promise<CalendarEntry[] | null> {
+  const key = `${start}:${end}`;
+  const cached = calendarCache.get(key);
   if (cached) return cached;
   try {
     const host = credentials.apiKey.startsWith("PK")
       ? "paper-api.alpaca.markets"
       : "api.alpaca.markets";
     const response = await fetch(
-      `https://${host}/v2/calendar?start=${date}&end=${date}`,
+      `https://${host}/v2/calendar?start=${start}&end=${end}`,
       {
         headers: {
           "APCA-API-KEY-ID": credentials.apiKey,
@@ -68,17 +74,57 @@ async function fetchCalendarDay(
       },
     );
     if (!response.ok) return null;
-    const days = (await response.json()) as Array<
-      CalendarDay & { date?: string }
-    >;
-    const day = days.find((entry) => entry.date === date);
-    if (!day) return null;
-    calendarCache.set(date, day);
-    return day;
+    const days = (await response.json()) as CalendarEntry[];
+    if (!Array.isArray(days)) return null;
+    calendarCache.set(key, days);
+    return days;
   } catch {
-    // Standard hours are assumed when the calendar cannot be read.
     return null;
   }
+}
+
+/** One day's hours; standard hours are assumed when it cannot be read. */
+async function fetchCalendarDay(
+  date: string,
+  credentials: AlpacaCredentials,
+): Promise<CalendarDay | null> {
+  const days = await fetchCalendar(date, date, credentials);
+  return days?.find((entry) => entry.date === date) ?? null;
+}
+
+async function fetchBars(
+  params: Record<string, string>,
+  credentials: AlpacaCredentials,
+): Promise<Record<string, IntradayBar[]>> {
+  const bars: Record<string, IntradayBar[]> = {};
+  let pageToken: string | undefined;
+  do {
+    const page = await alpacaGet<{
+      bars?: Record<string, IntradayBar[]>;
+      next_page_token?: string | null;
+    }>(
+      "bars",
+      {
+        ...params,
+        limit: "10000",
+        adjustment: "split",
+        feed: FEED,
+        ...(pageToken ? { page_token: pageToken } : {}),
+      },
+      credentials,
+    );
+    for (const [ticker, tickerBars] of Object.entries(page.bars ?? {})) {
+      bars[ticker] = [...(bars[ticker] ?? []), ...tickerBars];
+    }
+    pageToken = page.next_page_token ?? undefined;
+  } while (pageToken);
+  return bars;
+}
+
+function normalizeTickers(tickers: string[]): string[] {
+  return [...new Set(tickers.map((ticker) => ticker.trim().toUpperCase()))]
+    .filter(supportsMarketPriceLookup)
+    .slice(0, MAX_TICKERS);
 }
 
 const unavailable = (message: string) => ({
@@ -123,11 +169,7 @@ export const getIntraday = action({
       throw new Error("Not authenticated");
     }
 
-    const tickers = [
-      ...new Set(args.tickers.map((ticker) => ticker.trim().toUpperCase())),
-    ]
-      .filter(supportsMarketPriceLookup)
-      .slice(0, MAX_TICKERS);
+    const tickers = normalizeTickers(args.tickers);
     if (tickers.length === 0) return unavailable("No tickers to price.");
 
     const credentials = getAlpacaCredentials();
@@ -159,33 +201,18 @@ export const getIntraday = action({
       const preview = buildIntradaySession(snapshots, {}, now, calendar);
       if (!preview) return unavailable("No live prices for these holdings.");
 
-      const bars: Record<string, IntradayBar[]> = {};
-      if (now >= hours.extendedOpen) {
-        let pageToken: string | undefined;
-        do {
-          const page = await alpacaGet<{
-            bars?: Record<string, IntradayBar[]>;
-            next_page_token?: string | null;
-          }>(
-            "bars",
-            {
-              symbols: preview.quotes.map((quote) => quote.ticker).join(","),
-              timeframe: "5Min",
-              start: new Date(hours.extendedOpen).toISOString(),
-              end: new Date(hours.extendedClose).toISOString(),
-              limit: "10000",
-              adjustment: "split",
-              feed: FEED,
-              ...(pageToken ? { page_token: pageToken } : {}),
-            },
-            credentials,
-          );
-          for (const [ticker, tickerBars] of Object.entries(page.bars ?? {})) {
-            bars[ticker] = [...(bars[ticker] ?? []), ...tickerBars];
-          }
-          pageToken = page.next_page_token ?? undefined;
-        } while (pageToken);
-      }
+      const bars =
+        now >= hours.extendedOpen
+          ? await fetchBars(
+              {
+                symbols: preview.quotes.map((quote) => quote.ticker).join(","),
+                timeframe: "5Min",
+                start: new Date(hours.extendedOpen).toISOString(),
+                end: new Date(hours.extendedClose).toISOString(),
+              },
+              credentials,
+            )
+          : {};
 
       return {
         status: "ok" as const,
@@ -195,6 +222,132 @@ export const getIntraday = action({
       console.warn("Live portfolio prices unavailable:", error);
       return unavailable(
         error instanceof Error ? error.message : "Live prices are unavailable.",
+      );
+    }
+  },
+});
+
+const MAX_WINDOW_DAYS = 45;
+const DAY_MS = 86_400_000;
+
+const windowUnavailable = (message: string) => ({
+  status: "unavailable" as const,
+  message,
+  window: null,
+});
+
+/**
+ * Regular-hours price paths for the given tickers from `startDate` to now,
+ * for the portfolio page's 1W and 1M views. Nothing is stored.
+ */
+export const getWindow = action({
+  args: { tickers: v.array(v.string()), startDate: v.string() },
+  returns: v.object({
+    status: v.union(v.literal("ok"), v.literal("unavailable")),
+    message: v.optional(v.string()),
+    window: v.union(
+      v.null(),
+      v.object({
+        baselineDate: v.string(),
+        sessions: v.array(
+          v.object({ date: v.string(), open: v.number(), close: v.number() }),
+        ),
+        asOf: v.number(),
+        times: v.array(v.number()),
+        quotes: v.array(
+          v.object({
+            ticker: v.string(),
+            price: v.number(),
+            previousClose: v.number(),
+            lastClose: v.number(),
+            priceAt: v.number(),
+            prices: v.array(v.number()),
+          }),
+        ),
+      }),
+    ),
+  }),
+  handler: async (ctx, args) => {
+    const userId = await getAuthUserId(ctx);
+    if (!userId) {
+      throw new Error("Not authenticated");
+    }
+
+    const tickers = normalizeTickers(args.tickers);
+    if (tickers.length === 0) return windowUnavailable("No tickers to price.");
+    const now = Date.now();
+    const startAt = Date.parse(`${args.startDate}T00:00:00.000Z`);
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(args.startDate) ||
+      !Number.isFinite(startAt) ||
+      startAt > now ||
+      now - startAt > MAX_WINDOW_DAYS * DAY_MS
+    ) {
+      return windowUnavailable("Unsupported date range.");
+    }
+
+    const credentials = getAlpacaCredentials();
+    if (!credentials) {
+      return windowUnavailable("Live prices are not configured.");
+    }
+
+    try {
+      // Look far enough back to find the trading day before the window, and a
+      // day ahead so "today" is included whatever the server's own date is.
+      const day = (time: number) => new Date(time).toISOString().slice(0, 10);
+      const calendar = await fetchCalendar(
+        day(startAt - 10 * DAY_MS),
+        day(now + DAY_MS),
+        credentials,
+      );
+      if (!calendar) return windowUnavailable("Market calendar unavailable.");
+      const sessions = calendar.flatMap((entry) =>
+        entry.date && entry.open && entry.close
+          ? [
+              {
+                date: entry.date,
+                open: newYorkTime(entry.date, entry.open),
+                close: newYorkTime(entry.date, entry.close),
+              },
+            ]
+          : [],
+      );
+      const baseline = sessions
+        .filter((session) => session.date < args.startDate)
+        .at(-1);
+      const inWindow = sessions.filter(
+        (session) => session.date >= args.startDate && session.open <= now,
+      );
+      if (!baseline || inWindow.length === 0) {
+        return windowUnavailable("No trading sessions in this range.");
+      }
+
+      // Finer bars for a week; coarser for a month keeps the path a similar
+      // length.
+      const barMinutes = inWindow.length <= 6 ? 15 : 30;
+      const bars = await fetchBars(
+        {
+          symbols: tickers.join(","),
+          timeframe: `${barMinutes}Min`,
+          start: new Date(baseline.open).toISOString(),
+          end: new Date(now).toISOString(),
+        },
+        credentials,
+      );
+      const window = buildPriceWindow({
+        baseline,
+        sessions: inWindow,
+        bars,
+        barMs: barMinutes * 60_000,
+        now,
+      });
+      return window
+        ? { status: "ok" as const, window }
+        : windowUnavailable("No prices for these holdings in this range.");
+    } catch (error) {
+      console.warn("Portfolio price window unavailable:", error);
+      return windowUnavailable(
+        error instanceof Error ? error.message : "Prices are unavailable.",
       );
     }
   },

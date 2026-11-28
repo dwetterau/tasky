@@ -2,7 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   applyLiveQuotes,
   buildIntradaySeries,
+  buildWindowSeries,
   isSessionLive,
+  mergeLiveTip,
+  withProxyQuotes,
   stackDiverging,
   type LiveHoldingInput,
   type LiveSession,
@@ -152,5 +155,135 @@ describe("diverging stack", () => {
       [-1, 0],
       [2, 4],
     ]);
+  });
+});
+
+describe("fund proxies", () => {
+  const voo = {
+    ticker: "VOO",
+    price: 505,
+    previousClose: 500,
+    priceAt: OPEN,
+    prices: [502, 505],
+  };
+  const withVoo = { ...session, quotes: [voo] };
+  const fund = [{ ticker: "vfiax", currentPrice: 400 }];
+
+  it("moves a mutual fund with its exchange-traded stand-in", () => {
+    const [, estimate] = withProxyQuotes(withVoo, fund, false).quotes;
+    // The fund's 400 is its price at the previous close.
+    expect(estimate).toMatchObject({
+      ticker: "VFIAX",
+      proxy: "VOO",
+      previousClose: 400,
+      price: 404,
+    });
+    expect(estimate!.prices[0]).toBeCloseTo(401.6);
+  });
+
+  it("anchors on the latest price once the snapshot covers the session", () => {
+    const [, estimate] = withProxyQuotes(withVoo, fund, true).quotes;
+    expect(estimate!.price).toBe(400);
+    expect(estimate!.previousClose).toBeCloseTo(400 / 1.01);
+  });
+
+  it("leaves funds without a stand-in or a price alone", () => {
+    expect(
+      withProxyQuotes(
+        withVoo,
+        [
+          { ticker: "ZZZZX", currentPrice: 10 },
+          { ticker: "VFIAX", currentPrice: null },
+        ],
+        false,
+      ).quotes,
+    ).toHaveLength(1);
+  });
+});
+
+describe("multi-day window", () => {
+  const DAY = 86_400_000;
+  const window: LiveSession = {
+    sessionDate: "2026-11-25",
+    sessionOpen: OPEN - DAY,
+    sessionClose: OPEN + 1000,
+    asOf: OPEN + 500,
+    lastTradeAt: OPEN + 500,
+    baselineDate: "2026-11-23",
+    sessions: [
+      { date: "2026-11-24", open: OPEN - DAY, close: OPEN - DAY + 1000 },
+      { date: "2026-11-25", open: OPEN, close: OPEN + 1000 },
+    ],
+    times: [OPEN - DAY, OPEN - DAY + 1000, OPEN, OPEN + 500],
+    quotes: [
+      {
+        ticker: "AAA",
+        previousClose: 100,
+        price: 108,
+        priceAt: OPEN + 500,
+        prices: [101, 104, 106, 108],
+      },
+    ],
+  };
+
+  it("weights each move by the shares held at the time", () => {
+    const [series] = buildWindowSeries(
+      [holding({ shares: 10 })],
+      [
+        { date: "2026-11-23", holdings: [] },
+        {
+          date: "2026-11-24",
+          holdings: [{ ticker: "AAA", name: "AAA Inc", quantity: 4, value: 1 }],
+        },
+      ],
+      window,
+    );
+
+    // Nothing held overnight into the 24th, 4 shares that day and overnight,
+    // then today's 10 shares: 0, 4 x 3, 4 x 2, 10 x 2.
+    expect(series!.gains).toEqual([0, 12, 20, 40]);
+    // Percent ignores share counts altogether.
+    expect(series!.values).toEqual([1010, 1040, 1060, 1080]);
+    expect(series!.baseline).toBe(1000);
+  });
+
+  it("keeps the gain of a holding sold during the window", () => {
+    const series = buildWindowSeries(
+      [],
+      [
+        {
+          date: "2026-11-23",
+          holdings: [{ ticker: "AAA", name: "AAA Inc", quantity: 5, value: 1 }],
+        },
+        { date: "2026-11-24", holdings: [] },
+      ],
+      window,
+    );
+
+    expect(series).toHaveLength(1);
+    // Held only overnight into the 24th: 5 x 1.
+    expect(series[0]!.gains).toEqual([5, 5, 5, 5]);
+    expect(series[0]!.latestValue).toBe(0);
+    expect(series[0]!.percents!.at(-1)).toBeCloseTo(8);
+  });
+
+  it("extends the path with a newer live price", () => {
+    const live = {
+      ...session,
+      sessionDate: "2026-11-25",
+      asOf: OPEN + 800,
+      lastTradeAt: OPEN + 700,
+      quotes: [{ ...session.quotes[0]!, price: 109 }],
+    };
+    const merged = mergeLiveTip(window, live);
+    expect(merged.times.at(-1)).toBe(OPEN + 700);
+    expect(merged.quotes[0]!.prices.at(-1)).toBe(109);
+    // An older or after-hours trade changes nothing.
+    expect(mergeLiveTip(window, { ...live, lastTradeAt: OPEN + 400 })).toBe(
+      window,
+    );
+    expect(mergeLiveTip(window, { ...live, lastTradeAt: OPEN + 2000 })).toBe(
+      window,
+    );
   });
 });

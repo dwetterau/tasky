@@ -2,11 +2,9 @@
 
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import {
-  buildIntradaySeries,
   stackDiverging,
   isSessionLive,
   type IntradaySeries,
-  type LiveHoldingInput,
   type LiveSession,
 } from "@/lib/portfolioLive";
 import { niceTicks, useElementSize } from "./ReturnBars";
@@ -77,18 +75,9 @@ function percentChange(value: number, baseline: number): number {
 
 type Mode = "percent" | "dollars";
 
-const MODES: Array<{ value: Mode; label: string; caption: string }> = [
-  {
-    value: "percent",
-    label: "% change",
-    caption: "Percent change since the previous close.",
-  },
-  {
-    value: "dollars",
-    label: "$ change",
-    caption:
-      "Dollars gained or lost since the previous close, stacked: gains above the line, losses below, and the net as a line.",
-  },
+const MODES: Array<{ value: Mode; label: string }> = [
+  { value: "percent", label: "% change" },
+  { value: "dollars", label: "$ change" },
 ];
 
 const MIN_OWN_BANDS = 3;
@@ -153,14 +142,31 @@ type Line = {
   points: number[];
 };
 
+function dollarsAt(series: IntradaySeries, index: number): number {
+  return series.gains
+    ? series.gains[index]!
+    : series.values[index]! - series.baseline;
+}
+
+function latestDollars(series: IntradaySeries): number {
+  return series.gains?.at(-1) ?? series.latestValue - series.baseline;
+}
+
 export function IntradayChart({
-  holdings,
+  series: allSeries,
   session,
+  periodLabel,
+  since,
   hidden,
   onHiddenChange,
 }: {
-  holdings: LiveHoldingInput[];
+  /** Each holding's path, from buildIntradaySeries or buildWindowSeries. */
+  series: IntradaySeries[];
   session: LiveSession;
+  /** Column heading for the change, e.g. "Day" or "1W". */
+  periodLabel: string;
+  /** What change is measured from, e.g. "the previous close". */
+  since: string;
   hidden: ReadonlySet<string>;
   onHiddenChange: (hidden: Set<string>) => void;
 }) {
@@ -199,10 +205,6 @@ export function IntradayChart({
     }
   }, [pointedKey]);
 
-  const allSeries = useMemo(
-    () => buildIntradaySeries(holdings, session),
-    [holdings, session],
-  );
   // Colours go to holdings with a live price, largest first, so they are not
   // spent on ones that have no line to draw.
   const liveRanks = useMemo(
@@ -216,6 +218,7 @@ export function IntradayChart({
   );
   const live = isSessionLive(session);
   const { times } = session;
+  const sessions = session.sessions ?? null;
 
   const { lines, total } = useMemo(() => {
     const visible = allSeries
@@ -255,15 +258,23 @@ export function IntradayChart({
         label,
         color,
         members,
-        points: times.map((_, index) => {
-          const value = members.reduce(
-            (sum, member) => sum + member.values[index]!,
-            0,
-          );
-          return mode === "percent"
-            ? percentChange(value, memberBaseline)
-            : value - memberBaseline;
-        }),
+        points:
+          mode === "percent" && members.length === 1 && members[0]!.percents
+            ? members[0]!.percents
+            : times.map((_, index) =>
+                mode === "percent"
+                  ? percentChange(
+                      members.reduce(
+                        (sum, member) => sum + member.values[index]!,
+                        0,
+                      ),
+                      memberBaseline,
+                    )
+                  : members.reduce(
+                      (sum, member) => sum + dollarsAt(member, index),
+                      0,
+                    ),
+              ),
       };
     };
     return {
@@ -291,10 +302,17 @@ export function IntradayChart({
           (sum, { series }) => sum + series.latestValue,
           0,
         ),
-        points: values.map((value) =>
+        latestChange: visible.reduce(
+          (sum, { series }) => sum + latestDollars(series),
+          0,
+        ),
+        points: values.map((value, index) =>
           mode === "percent"
             ? percentChange(value, baseline)
-            : value - baseline,
+            : visible.reduce(
+                (sum, { series }) => sum + dollarsAt(series, index),
+                0,
+              ),
         ),
       },
     };
@@ -361,9 +379,34 @@ export function IntradayChart({
     session.asOf <= session.sessionClose
       ? session.sessionClose
       : Math.max(session.sessionClose, times.at(-1) ?? 0);
-  const xFor = (time: number) =>
-    MARGIN.left +
-    ((time - domainStart) / (domainEnd - domainStart)) * plotWidth;
+  // Across several days only trading hours are drawn: each session gets an
+  // equal share of the width and the nights and weekends between them none.
+  const xFor = (time: number) => {
+    if (!sessions) {
+      return (
+        MARGIN.left +
+        ((time - domainStart) / (domainEnd - domainStart)) * plotWidth
+      );
+    }
+    const found = sessions.findIndex((entry) => time <= entry.close);
+    const at = found < 0 ? sessions.length - 1 : found;
+    const entry = sessions[at]!;
+    const within = Math.min(
+      1,
+      Math.max(0, (time - entry.open) / (entry.close - entry.open)),
+    );
+    return MARGIN.left + ((at + within) / sessions.length) * plotWidth;
+  };
+  const timeAt = (x: number) => {
+    const share = (x - MARGIN.left) / plotWidth;
+    if (!sessions) return domainStart + share * (domainEnd - domainStart);
+    const slot = Math.min(
+      sessions.length - 1e-6,
+      Math.max(0, share * sessions.length),
+    );
+    const entry = sessions[Math.floor(slot)]!;
+    return entry.open + (slot % 1) * (entry.close - entry.open);
+  };
   const yFor = (percent: number) =>
     MARGIN.top + ((yMax - percent) / (yMax - yMin)) * plotHeight;
   const pathFor = (points: number[]) =>
@@ -375,6 +418,7 @@ export function IntradayChart({
       .join(" ");
 
   const hourTicks = useMemo(() => {
+    if (sessions) return [];
     const hours = (domainEnd - domainStart) / HOUR_MS;
     const step = hours > 0 && plotWidth / hours < 64 ? 2 * HOUR_MS : HOUR_MS;
     const ticks: number[] = [];
@@ -386,22 +430,24 @@ export function IntradayChart({
       ticks.push(tick);
     }
     return ticks;
-  }, [domainEnd, domainStart, plotWidth]);
+  }, [domainEnd, domainStart, plotWidth, sessions]);
   const sessionMarkers = [
     { time: session.sessionOpen, label: "Open", extendsLeft: true },
     { time: session.sessionClose, label: "Close", extendsLeft: false },
-  ].filter(({ time, extendsLeft }) =>
-    // Only worth marking where the chart runs past it into extended hours.
-    extendsLeft ? time > domainStart : time < domainEnd,
+  ].filter(
+    ({ time, extendsLeft }) =>
+      // Only worth marking where the chart runs past it into extended hours.
+      !sessions && (extendsLeft ? time > domainStart : time < domainEnd),
   );
+  // Label as many days as fit without the dates running into each other.
+  const dayLabelEvery = sessions
+    ? Math.max(1, Math.ceil(52 / (plotWidth / sessions.length || 1)))
+    : 1;
 
   const handleMove = (event: MouseEvent<SVGSVGElement>) => {
     if (times.length === 0 || plotWidth <= 0) return;
     const bounds = event.currentTarget.getBoundingClientRect();
-    const time =
-      domainStart +
-      ((event.clientX - bounds.left - MARGIN.left) / plotWidth) *
-        (domainEnd - domainStart);
+    const time = timeAt(event.clientX - bounds.left);
     let nearest = 0;
     times.forEach((candidate, index) => {
       if (Math.abs(candidate - time) < Math.abs(times[nearest]! - time)) {
@@ -494,7 +540,7 @@ export function IntradayChart({
       </text>
     );
   };
-  const totalChange = total.latestValue - total.baseline;
+  const totalChange = total.latestChange;
   const totalPercent = percentChange(total.latestValue, total.baseline);
   const rows = allSeries
     .map((series) => ({
@@ -502,8 +548,10 @@ export function IntradayChart({
       color: otherKeys.has(series.key)
         ? "var(--series-other)"
         : colorFor(liveRanks.get(series.key) ?? 0, ownBands),
-      change: series.latestValue - series.baseline,
-      percent: percentChange(series.latestValue, series.baseline),
+      change: latestDollars(series),
+      percent:
+        series.percents?.at(-1) ??
+        percentChange(series.latestValue, series.baseline),
     }))
     .sort((a, b) => {
       const order =
@@ -594,7 +642,11 @@ export function IntradayChart({
             ))}
           </div>
           <p className="min-w-0 flex-1 truncate text-xs text-(--muted)">
-            {MODES.find((option) => option.value === mode)!.caption}
+            {mode === "percent"
+              ? `Percent change since ${since}.`
+              : `Dollars gained or lost since ${since}${
+                  sessions ? ", on the shares held each day" : ""
+                }, stacked: gains above the line, losses below, and the net as a line.`}
           </p>
           <div
             className="flex shrink-0 items-center gap-1 text-xs text-(--muted)"
@@ -709,6 +761,39 @@ export function IntradayChart({
                   </g>
                 );
               })}
+              {sessions?.map((entry, index) => (
+                <g key={entry.date} pointerEvents="none">
+                  {index > 0 ? (
+                    <line
+                      x1={xFor(entry.open)}
+                      x2={xFor(entry.open)}
+                      y1={MARGIN.top}
+                      y2={MARGIN.top + plotHeight}
+                      stroke="var(--card-border)"
+                      strokeWidth={1}
+                    />
+                  ) : null}
+                  {index % dayLabelEvery === 0 ? (
+                    <text
+                      x={xFor(entry.open) + 4}
+                      y={height - MARGIN.bottom + 16}
+                      fill="var(--muted)"
+                      fontSize={11}
+                    >
+                      {new Intl.DateTimeFormat(
+                        "en-US",
+                        sessions.length <= 6
+                          ? {
+                              weekday: "short",
+                              day: "numeric",
+                              timeZone: "UTC",
+                            }
+                          : { month: "short", day: "numeric", timeZone: "UTC" },
+                      ).format(new Date(`${entry.date}T12:00:00Z`))}
+                    </text>
+                  ) : null}
+                </g>
+              ))}
               {hourTicks.map((tick) => (
                 <text
                   key={tick}
@@ -730,15 +815,18 @@ export function IntradayChart({
                 strokeWidth={1}
                 strokeDasharray="4 3"
               />
-              <text
-                x={MARGIN.left + plotWidth}
-                y={yFor(0) - 5}
-                textAnchor="end"
-                fill="var(--muted)"
-                fontSize={10}
-              >
-                Previous close
-              </text>
+              {/* Hidden once the lines reach it, so it never sits under them. */}
+              {xFor(times[lastIndex]!) < MARGIN.left + plotWidth - 96 ? (
+                <text
+                  x={MARGIN.left + plotWidth}
+                  y={yFor(0) - 5}
+                  textAnchor="end"
+                  fill="var(--muted)"
+                  fontSize={10}
+                >
+                  {sessions ? "Start" : "Previous close"}
+                </text>
+              ) : null}
 
               <g pointerEvents="none">
                 {stacked ? (
@@ -885,6 +973,14 @@ export function IntradayChart({
               }
             >
               <p className="font-semibold">
+                {sessions
+                  ? `${new Intl.DateTimeFormat("en-US", {
+                      weekday: "short",
+                      month: "short",
+                      day: "numeric",
+                      timeZone: NEW_YORK,
+                    }).format(new Date(times[hoverIndex]!))} · `
+                  : ""}
                 {formatTime(times[hoverIndex]!)} ET
               </p>
               <div className="mt-1.5 flex items-baseline justify-between gap-2 border-b border-(--card-border) pb-1.5">
@@ -936,14 +1032,17 @@ export function IntradayChart({
                     ? "Live · after hours"
                     : "Live"
               } · latest trade ${formatTime(session.lastTradeAt, true)} ET, refreshed every 5 seconds.`
-            : `Market closed · showing the ${new Intl.DateTimeFormat("en-US", {
-                weekday: "short",
-                month: "short",
-                day: "numeric",
-                timeZone: "UTC",
-              }).format(
+            : `Market closed · ${sessions ? "prices through" : "showing the"} ${new Intl.DateTimeFormat(
+                "en-US",
+                {
+                  weekday: "short",
+                  month: "short",
+                  day: "numeric",
+                  timeZone: "UTC",
+                },
+              ).format(
                 new Date(`${session.sessionDate}T12:00:00Z`),
-              )} session.`}{" "}
+              )}${sessions ? "" : " session"}.`}{" "}
           Last fetched {formatTime(session.asOf, true)} ET.
         </p>
       </div>
@@ -979,8 +1078,8 @@ export function IntradayChart({
         <div className="grid grid-cols-[minmax(0,1fr)_4.5rem_4rem_4.75rem] gap-x-2 px-3 pt-2 text-[11px] uppercase tracking-wide text-(--muted)">
           {sortHeader("name", "Holding")}
           {sortHeader("price", "Price")}
-          {sortHeader("percent", "Day")}
-          {sortHeader("change", "Day $")}
+          {sortHeader("percent", periodLabel)}
+          {sortHeader("change", `${periodLabel} $`)}
         </div>
         <div
           ref={listRef}
@@ -1002,7 +1101,11 @@ export function IntradayChart({
                 onMouseEnter={() => setHighlightKey(series.key)}
                 onFocus={() => setHighlightKey(series.key)}
                 onBlur={() => setHighlightKey(null)}
-                title={`${series.name || series.label}\nClick to ${isHidden ? "show" : "hide"}; Shift-click to show only this`}
+                title={`${series.name || series.label}${
+                  series.proxy
+                    ? `\nPrice estimated from ${series.proxy}, which tracks the same index`
+                    : ""
+                }\nClick to ${isHidden ? "show" : "hide"}; Shift-click to show only this`}
                 className={`grid w-full grid-cols-[minmax(0,1fr)_4.5rem_4rem_4.75rem] items-center gap-x-2 px-3 py-1 text-left text-xs hover:bg-(--hover) ${
                   isHidden ? "opacity-45" : ""
                 } ${
@@ -1029,6 +1132,7 @@ export function IntradayChart({
                   </span>
                 </span>
                 <span className="text-right tabular-nums text-(--muted)">
+                  {series.proxy ? "≈ " : ""}
                   {formatPrice(series.live ? series.latestPrice : null)}
                 </span>
                 {series.live ? (

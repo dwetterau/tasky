@@ -8,9 +8,19 @@ import type { TreemapNode } from "recharts/types/chart/Treemap";
 import { api } from "../../../convex/_generated/api";
 import { Navigation } from "@/components/Navigation";
 import { SignIn } from "@/components/SignIn";
-import { applyLiveQuotes, isSessionLive } from "@/lib/portfolioLive";
+import { proxyFor } from "@/lib/fundProxies";
+import {
+  applyLiveQuotes,
+  buildIntradaySeries,
+  buildWindowSeries,
+  isSessionLive,
+  mergeLiveTip,
+  windowToSession,
+  withProxyQuotes,
+} from "@/lib/portfolioLive";
 import { colorForReturn, RETURN_LEGEND } from "@/lib/portfolioMapColors";
 import { useLivePortfolio } from "@/lib/useLivePortfolio";
+import { usePriceWindow } from "@/lib/usePriceWindow";
 import { useAuthSession } from "@/lib/useAuthSession";
 import { ReturnBars, type ChartDatum } from "./ReturnBars";
 import { IntradayChart } from "./IntradayChart";
@@ -24,6 +34,7 @@ type HistoryArgs = FunctionArgs<typeof api.portfolio.getSnapshotHistory>;
 type ScopeMode = "all" | "single" | "custom";
 type Horizon = "1d" | "1w" | "1m" | "3m" | "ytd" | "total";
 type ChartView = "map" | "bars" | "time";
+type OverTimeView = "detailed" | "snapshot";
 
 const CHART_VIEWS: Array<{ value: ChartView; label: string }> = [
   { value: "map", label: "Map" },
@@ -31,8 +42,7 @@ const CHART_VIEWS: Array<{ value: ChartView; label: string }> = [
   { value: "time", label: "Over time" },
 ];
 
-const PILL =
-  "rounded-md px-2 py-0.5 text-xs font-medium transition-colors";
+const PILL = "rounded-md px-2 py-0.5 text-xs font-medium transition-colors";
 const PILL_ON = "bg-(--accent)/15 text-accent";
 const PILL_OFF = "text-(--muted) hover:bg-(--hover) hover:text-foreground";
 const STAT_LABEL = "text-[11px] uppercase tracking-wide text-(--muted)";
@@ -308,6 +318,7 @@ function PortfolioContent() {
   const [customIds, setCustomIds] = useState<Set<string>>(() => new Set());
   const [horizon, setHorizon] = useState<Horizon>("1d");
   const [chartView, setChartView] = useState<ChartView>("map");
+  const [overTimeView, setOverTimeView] = useState<OverTimeView>("detailed");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [history, setHistory] = useState<History | null>(null);
   const [isLoading, setIsLoading] = useState(false);
@@ -441,16 +452,85 @@ function PortfolioContent() {
 
   // The 1D horizon runs on live prices; the snapshot stays as the source of
   // share counts and as the fallback when no live price is available.
-  const liveTickers = useMemo(
-    () =>
-      snapshot?.status === "ok"
-        ? snapshot.holdings.flatMap((holding) =>
-            holding.ticker && holding.shares > 0 ? [holding.ticker] : [],
-          )
-        : [],
-    [snapshot],
+  const windowStart =
+    horizon === "1w" || horizon === "1m" ? shiftDate(today, horizon) : null;
+  // The detailed 1W and 1M charts run on price history rather than snapshots.
+  const detailedWindow =
+    windowStart !== null && chartView === "time" && overTimeView === "detailed";
+  const liveTickers = useMemo(() => {
+    if (snapshot?.status !== "ok") return [];
+    const tickers = new Set(
+      snapshot.holdings.flatMap((holding) =>
+        holding.ticker && holding.shares > 0 ? [holding.ticker] : [],
+      ),
+    );
+    // A holding sold during the window still moved the total while held.
+    if (detailedWindow && history?.status === "ok") {
+      for (const point of history.points) {
+        if (point.date < windowStart) continue;
+        for (const holding of point.holdings) {
+          if (holding.ticker && holding.quantity > 0) {
+            tickers.add(holding.ticker);
+          }
+        }
+      }
+    }
+    // Mutual funds are estimated from an exchange-traded stand-in.
+    for (const ticker of [...tickers]) {
+      const proxy = proxyFor(ticker);
+      if (proxy) tickers.add(proxy);
+    }
+    return [...tickers];
+  }, [detailedWindow, history, snapshot, windowStart]);
+  const polledSession = useLivePortfolio(
+    liveTickers,
+    horizon === "1d" || detailedWindow,
   );
-  const liveSession = useLivePortfolio(liveTickers, horizon === "1d");
+  const priceWindow = usePriceWindow(liveTickers, windowStart, detailedWindow);
+
+  // Map, Bars and the header only go live on the 1D horizon.
+  const liveSession = useMemo(
+    () =>
+      horizon === "1d" && polledSession && snapshot?.status === "ok"
+        ? withProxyQuotes(
+            polledSession,
+            snapshot.holdings,
+            (snapshot.summary.latestPriceDate ?? "") >=
+              polledSession.sessionDate,
+          )
+        : null,
+    [horizon, polledSession, snapshot],
+  );
+  const daySeries = useMemo(
+    () =>
+      liveSession && snapshot?.status === "ok"
+        ? buildIntradaySeries(snapshot.holdings, liveSession)
+        : null,
+    [liveSession, snapshot],
+  );
+  const windowSession = useMemo(() => {
+    if (priceWindow.status !== "ok" || snapshot?.status !== "ok") return null;
+    const merged = mergeLiveTip(
+      windowToSession(priceWindow.window),
+      polledSession,
+    );
+    return withProxyQuotes(
+      merged,
+      snapshot.holdings,
+      (snapshot.summary.latestPriceDate ?? "") >= merged.sessionDate,
+    );
+  }, [polledSession, priceWindow, snapshot]);
+  const windowSeries = useMemo(
+    () =>
+      windowSession && snapshot?.status === "ok"
+        ? buildWindowSeries(
+            snapshot.holdings,
+            history?.status === "ok" ? history.points : [],
+            windowSession,
+          )
+        : null,
+    [history, snapshot, windowSession],
+  );
   const view = useMemo<Snapshot | null>(() => {
     if (snapshot?.status !== "ok" || !liveSession) return snapshot;
     const live = applyLiveQuotes(
@@ -476,7 +556,8 @@ function PortfolioContent() {
       },
     };
   }, [liveSession, snapshot]);
-  const isLive = liveSession !== null && isSessionLive(liveSession);
+  const shownSession = liveSession ?? (detailedWindow ? windowSession : null);
+  const isLive = shownSession !== null && isSessionLive(shownSession);
 
   const baselinePoint = useMemo(() => {
     if (
@@ -675,11 +756,15 @@ function PortfolioContent() {
   const timeWindowLabel =
     horizon === "total"
       ? "all recorded snapshots"
-      : horizon === "1d"
-        ? liveSession
-          ? "today's move since the previous close, for the total and each holding"
-          : "the past week (live prices are unavailable)"
-        : `snapshots since ${timeWindowStart}`;
+      : detailedWindow && windowSession
+        ? "price moves since the period began, for the total and each holding"
+        : horizon === "1d"
+          ? liveSession
+            ? "today's move since the previous close, for the total and each holding"
+            : "the past week (live prices are unavailable)"
+          : detailedWindow && priceWindow.status === "unavailable"
+            ? `snapshots since ${timeWindowStart} (price history is unavailable)`
+            : `snapshots since ${timeWindowStart}`;
 
   const activeEntry =
     holdingDetails.find((detail) => detail.id === hoveredId) ??
@@ -803,7 +888,7 @@ function PortfolioContent() {
 
   const horizonDescription =
     horizon === "1d"
-      ? isLive
+      ? liveSession && isLive
         ? "Previous market close to now"
         : view?.summary.dayReturnDate
           ? `Previous market close to ${view.summary.dayReturnDate}`
@@ -857,13 +942,13 @@ function PortfolioContent() {
             ) : null}
           </div>
           <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-2">
-            {liveSession ? (
+            {shownSession ? (
               <p
                 className="inline-flex items-center gap-1.5 text-xs text-(--muted)"
                 title={
                   isLive
-                    ? "1D values use live prices and refresh every 5 seconds"
-                    : "The market is closed; 1D values use the last session's prices"
+                    ? "Live prices, refreshed every 5 seconds"
+                    : "The market is closed; showing the last session's prices"
                 }
               >
                 <span className="relative flex h-2 w-2">
@@ -880,12 +965,14 @@ function PortfolioContent() {
                   <>
                     Live{" "}
                     <time
-                      dateTime={new Date(liveSession.lastTradeAt).toISOString()}
+                      dateTime={new Date(
+                        shownSession.lastTradeAt,
+                      ).toISOString()}
                       className="font-medium tabular-nums text-foreground"
                     >
                       {new Intl.DateTimeFormat(undefined, {
                         timeStyle: "medium",
-                      }).format(new Date(liveSession.lastTradeAt))}
+                      }).format(new Date(shownSession.lastTradeAt))}
                     </time>
                   </>
                 ) : (
@@ -1002,9 +1089,7 @@ function PortfolioContent() {
               <div className="px-3 py-2">
                 <dt className={STAT_LABEL}>Value</dt>
                 <dd className="text-lg font-semibold leading-tight tabular-nums">
-                  {formatCurrency(
-                    (view ?? snapshot).summary.totalCurrentValue,
-                  )}
+                  {formatCurrency((view ?? snapshot).summary.totalCurrentValue)}
                   {selectedReturn.amount === null ? null : (
                     <span
                       className={`ml-1.5 text-sm font-medium ${toneClass(selectedReturn.amount)}`}
@@ -1081,6 +1166,44 @@ function PortfolioContent() {
                       </button>
                     ))}
                   </div>
+                  {chartView === "time" && windowStart !== null ? (
+                    <div
+                      className="inline-flex shrink-0 rounded-md border border-(--card-border) bg-background p-0.5"
+                      role="tablist"
+                      aria-label="Over-time chart"
+                    >
+                      {(
+                        [
+                          [
+                            "detailed",
+                            "Detailed",
+                            "Price moves through each trading day",
+                          ],
+                          [
+                            "snapshot",
+                            "Snapshot",
+                            "Daily snapshots of value, with share changes and gaps",
+                          ],
+                        ] as const
+                      ).map(([value, label, hint]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          role="tab"
+                          aria-selected={overTimeView === value}
+                          title={hint}
+                          onClick={() => setOverTimeView(value)}
+                          className={`rounded px-2 py-0.5 text-xs font-medium transition-colors ${
+                            overTimeView === value
+                              ? "bg-(--accent)/15 text-accent"
+                              : "text-(--muted) hover:text-foreground"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : null}
                   <p className="hidden min-w-0 truncate text-xs text-(--muted) md:block">
                     {chartView === "map"
                       ? "Area is position value; colour is return for the horizon."
@@ -1108,13 +1231,34 @@ function PortfolioContent() {
                   ))}
                 </div>
               </div>
-              {chartView === "time" && horizon === "1d" && liveSession ? (
+              {chartView === "time" && liveSession && daySeries ? (
                 <IntradayChart
-                  holdings={snapshot.holdings}
+                  series={daySeries}
                   session={liveSession}
+                  periodLabel="Day"
+                  since="the previous close"
                   hidden={hiddenTickers}
                   onHiddenChange={setHiddenTickers}
                 />
+              ) : detailedWindow && windowSession && windowSeries ? (
+                <IntradayChart
+                  series={windowSeries}
+                  session={windowSession}
+                  periodLabel={horizon === "1w" ? "1W" : "1M"}
+                  since={`the ${new Intl.DateTimeFormat("en-US", {
+                    month: "short",
+                    day: "numeric",
+                    timeZone: "UTC",
+                  }).format(
+                    new Date(`${windowSession.baselineDate}T12:00:00Z`),
+                  )} close`}
+                  hidden={hiddenTickers}
+                  onHiddenChange={setHiddenTickers}
+                />
+              ) : detailedWindow && priceWindow.status === "loading" ? (
+                <div className="flex h-[52vh] min-h-[380px] items-center justify-center px-6 text-center text-sm text-(--muted)">
+                  Loading price history…
+                </div>
               ) : chartView === "time" ? (
                 history?.status === "ok" ? (
                   <ValueOverTime

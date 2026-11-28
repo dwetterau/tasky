@@ -1,5 +1,7 @@
 /** Overlays live intraday prices on a snapshot's holdings. */
 
+import { proxyFor } from "./fundProxies";
+
 export type LiveSession = {
   sessionDate: string;
   /** Regular trading hours; `times` can run before and after them. */
@@ -8,13 +10,26 @@ export type LiveSession = {
   asOf: number;
   lastTradeAt: number;
   times: number[];
-  quotes: Array<{
-    ticker: string;
-    price: number;
-    previousClose: number;
-    priceAt: number;
-    prices: number[];
-  }>;
+  quotes: LiveQuote[];
+  /**
+   * Set when the path spans several trading days: each one's regular hours,
+   * and the date whose close everything is measured from.
+   */
+  sessions?: Array<{ date: string; open: number; close: number }>;
+  baselineDate?: string;
+};
+
+export type LiveQuote = {
+  ticker: string;
+  price: number;
+  /** The close change is measured from. */
+  previousClose: number;
+  /** The close before the latest session; `previousClose` when omitted. */
+  lastClose?: number;
+  priceAt: number;
+  prices: number[];
+  /** The ticker these prices were estimated from, for a mutual fund. */
+  proxy?: string;
 };
 
 export type LiveHoldingInput = {
@@ -109,6 +124,15 @@ export type IntradaySeries = {
   label: string;
   name: string;
   live: boolean;
+  /** The ticker a mutual fund's prices were estimated from. */
+  proxy?: string;
+  /**
+   * Running dollars gained since the baseline, where that differs from
+   * `values` minus `baseline` because share counts changed along the way.
+   */
+  gains?: number[];
+  /** Price-only percent change, for a holding no longer held. */
+  percents?: number[];
   /** Value at the previous close. */
   baseline: number;
   latestValue: number;
@@ -146,6 +170,7 @@ export function buildIntradaySeries(
       return {
         ...base,
         live: true,
+        proxy: quote.proxy,
         baseline: holding.shares * quote.previousClose,
         latestValue: holding.shares * quote.price,
         latestPrice: quote.price,
@@ -273,4 +298,238 @@ export function stackDiverging(
     return { lower, upper, runs };
   });
   return { times: grid, bands };
+}
+
+/**
+ * Adds estimated quotes for mutual funds that have none, by applying their
+ * exchange-traded stand-in's moves to the fund's own last known price. That
+ * price is the fund's value at the latest close when the snapshot already
+ * covers the session, and at the close before it otherwise.
+ */
+export function withProxyQuotes(
+  session: LiveSession,
+  holdings: Array<Pick<LiveHoldingInput, "ticker" | "currentPrice">>,
+  snapshotCoversSession: boolean,
+): LiveSession {
+  const quotes = quotesByTicker(session);
+  const estimated = holdings.flatMap((holding): LiveQuote[] => {
+    const ticker = holding.ticker.trim().toUpperCase();
+    const proxy = proxyFor(ticker);
+    const source = proxy ? quotes.get(proxy) : undefined;
+    if (!proxy || !source || quotes.has(ticker) || !holding.currentPrice) {
+      return [];
+    }
+    const anchor = snapshotCoversSession
+      ? source.price
+      : (source.lastClose ?? source.previousClose);
+    if (!(anchor > 0)) return [];
+    const scale = holding.currentPrice / anchor;
+    return [
+      {
+        ticker,
+        proxy,
+        price: source.price * scale,
+        previousClose: source.previousClose * scale,
+        lastClose: (source.lastClose ?? source.previousClose) * scale,
+        priceAt: source.priceAt,
+        prices: source.prices.map((price) => price * scale),
+      },
+    ];
+  });
+  return estimated.length === 0
+    ? session
+    : { ...session, quotes: [...session.quotes, ...estimated] };
+}
+
+export type PriceWindowInput = {
+  baselineDate: string;
+  sessions: Array<{ date: string; open: number; close: number }>;
+  asOf: number;
+  times: number[];
+  quotes: LiveQuote[];
+};
+
+/** A multi-day price window in the shape the intraday views consume. */
+export function windowToSession(window: PriceWindowInput): LiveSession {
+  const first = window.sessions[0]!;
+  const last = window.sessions.at(-1)!;
+  return {
+    sessionDate: last.date,
+    sessionOpen: first.open,
+    sessionClose: last.close,
+    asOf: window.asOf,
+    lastTradeAt: window.times.at(-1) ?? window.asOf,
+    times: window.times,
+    quotes: window.quotes,
+    sessions: window.sessions,
+    baselineDate: window.baselineDate,
+  };
+}
+
+/**
+ * Extends a multi-day window with the latest live prices, so its last point
+ * keeps up between the window's own, slower refreshes.
+ */
+export function mergeLiveTip(
+  window: LiveSession,
+  live: LiveSession | null,
+): LiveSession {
+  const last = window.sessions?.at(-1);
+  if (!live || !last || live.sessionDate !== last.date) return window;
+  const tipAt = live.lastTradeAt;
+  const lastTime = window.times.at(-1) ?? -Infinity;
+  // Only regular-hours trades newer than the window's own last point.
+  if (tipAt <= lastTime || tipAt < last.open || tipAt > last.close) {
+    return window;
+  }
+  const liveQuotes = quotesByTicker(live);
+  return {
+    ...window,
+    asOf: live.asOf,
+    lastTradeAt: tipAt,
+    times: [...window.times, tipAt],
+    quotes: window.quotes.map((quote) => {
+      const price = liveQuotes.get(quote.ticker)?.price ?? quote.price;
+      return {
+        ...quote,
+        price,
+        priceAt: tipAt,
+        prices: [...quote.prices, price],
+      };
+    }),
+  };
+}
+
+export type WindowHistoryPoint = {
+  date: string;
+  holdings: Array<{
+    ticker: string;
+    name: string;
+    quantity: number;
+    value: number;
+  }>;
+};
+
+/**
+ * Each holding's path through a multi-day window.
+ *
+ * Percent change follows price alone. Dollars are a running gain that weights
+ * every price move by the shares actually held at the time, taken from the
+ * daily snapshots: a move during a session uses that day's share count, and
+ * the overnight gap into it uses the previous day's. Shares bought or sold
+ * therefore change how much later moves count without themselves registering
+ * as a gain or loss.
+ */
+export function buildWindowSeries(
+  holdings: LiveHoldingInput[],
+  history: WindowHistoryPoint[],
+  session: LiveSession,
+): IntradaySeries[] {
+  const sessions = session.sessions ?? [];
+  const quotes = quotesByTicker(session);
+  const points = [...history].sort((a, b) => a.date.localeCompare(b.date));
+  const latestHistoryDate = points.at(-1)?.date ?? "";
+  const current = new Map(
+    holdings.map((holding) => [holding.ticker.trim().toUpperCase(), holding]),
+  );
+
+  const sharesOn = (key: string, date: string): number => {
+    const currentShares = current.get(key)?.shares ?? 0;
+    // Past the last snapshot, today's positions are the best record.
+    if (date > latestHistoryDate) return currentShares;
+    const point =
+      points.filter((entry) => entry.date <= date).at(-1) ?? points[0];
+    if (!point) return currentShares;
+    return point.holdings
+      .filter((holding) => holding.ticker.trim().toUpperCase() === key)
+      .reduce((sum, holding) => sum + holding.quantity, 0);
+  };
+
+  let sessionIndex = 0;
+  const sessionOf = session.times.map((time) => {
+    while (
+      sessionIndex + 1 < sessions.length &&
+      time >= sessions[sessionIndex + 1]!.open
+    ) {
+      sessionIndex += 1;
+    }
+    return sessionIndex;
+  });
+
+  // Holdings sold during the window still made or lost money while held.
+  const formerNames = new Map<string, string>();
+  for (const point of points) {
+    if (point.date < (session.baselineDate ?? "")) continue;
+    for (const holding of point.holdings) {
+      const key = holding.ticker.trim().toUpperCase();
+      if (key && holding.quantity > 0 && !current.has(key) && quotes.has(key)) {
+        formerNames.set(key, holding.name);
+      }
+    }
+  }
+
+  const gainsFor = (key: string, quote: LiveQuote): number[] => {
+    let previous = quote.previousClose;
+    let gained = 0;
+    return quote.prices.map((price, index) => {
+      const at = sessionOf[index]!;
+      const overnight = session.times[index] === sessions[at]?.open;
+      const date = overnight
+        ? at === 0
+          ? (session.baselineDate ?? sessions[0]!.date)
+          : sessions[at - 1]!.date
+        : sessions[at]!.date;
+      gained += sharesOn(key, date) * (price - previous);
+      previous = price;
+      return gained;
+    });
+  };
+
+  const held = holdings
+    .filter((holding) => holding.currentValue > 0)
+    .map((holding): IntradaySeries => {
+      const key = holding.ticker.trim().toUpperCase();
+      const quote = holding.shares > 0 ? quotes.get(key) : undefined;
+      const base = { key, label: key || "Cash", name: holding.companyName };
+      if (!quote) {
+        return {
+          ...base,
+          live: false,
+          baseline: holding.currentValue,
+          latestValue: holding.currentValue,
+          latestPrice: holding.currentPrice,
+          values: session.times.map(() => holding.currentValue),
+        };
+      }
+      return {
+        ...base,
+        live: true,
+        proxy: quote.proxy,
+        baseline: holding.shares * quote.previousClose,
+        latestValue: holding.shares * quote.price,
+        latestPrice: quote.price,
+        values: quote.prices.map((price) => holding.shares * price),
+        gains: gainsFor(key, quote),
+      };
+    });
+  const former = [...formerNames].map(([key, name]): IntradaySeries => {
+    const quote = quotes.get(key)!;
+    return {
+      key,
+      label: key,
+      name,
+      live: true,
+      baseline: 0,
+      latestValue: 0,
+      latestPrice: quote.price,
+      values: quote.prices.map(() => 0),
+      gains: gainsFor(key, quote),
+      percents: quote.prices.map(
+        (price) => (price / quote.previousClose - 1) * 100,
+      ),
+    };
+  });
+  return [...held, ...former].sort(
+    (a, b) => b.latestValue - a.latestValue || a.key.localeCompare(b.key),
+  );
 }

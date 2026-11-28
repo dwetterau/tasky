@@ -60,3 +60,29 @@ from the previous close.
 - The latest price includes pre-market and after-hours trades, so 1D figures
   keep moving outside regular hours. Regular and extended hours come from
   Alpaca's market calendar, which also handles early-close days.
+
+## Detailed 1W and 1M views
+
+On the 1W and 1M horizons the "Over time" chart has two modes. "Snapshot" is
+the daily-snapshot chart described above. "Detailed" (the default) is the same
+view as live 1D, drawn across every trading day in the window from
+`portfolioLive.getWindow`: 15-minute bars for a week, 30-minute bars for a
+month, regular hours only, with trading days and early closes taken from
+Alpaca's market calendar.
+
+- Percent change follows price alone, measured from the close before the
+  window.
+- Dollar change is a running gain weighted by the shares actually held: each
+  session's moves use that day's share count from the account snapshots, and
+  the overnight gap into a session uses the previous day's. Buying or selling
+  changes how much later moves count but is not itself a gain or loss.
+- Map, Bars and the header figures still use the snapshot baseline on these
+  horizons, so their totals can differ slightly from the Detailed chart.
+
+## Mutual funds
+
+Mutual funds have no live price. Where one tracks the same index as an
+exchange-traded fund (`src/lib/fundProxies.ts`), its price is estimated by
+applying that fund's moves to the mutual fund's last known price, and it is
+marked "≈" in the holdings table. Holdings with neither a live price nor a
+stand-in keep their snapshot value.
