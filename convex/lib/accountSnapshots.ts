@@ -42,7 +42,27 @@ export type PortfolioSnapshotHistoryPoint = {
     value: number;
     costBasis: number;
   }>;
+  /**
+   * Shares in accounts whose snapshots only begin after this date but which
+   * were evidently already owned: their cost basis is not that first day's
+   * price, so they were not bought then. They are left out of `holdings` and
+   * the totals because there is no record of their value on this date.
+   */
+  untracked?: Array<{ ticker: string; quantity: number }>;
 };
+
+// A position bought on its account's first snapshot day costs what it is
+// worth that day; anything further from the day's price was owned earlier.
+const NEW_PURCHASE_TOLERANCE = 0.02;
+
+function ownedBeforeTracking(position: AccountSnapshotPosition): boolean {
+  if (!position.ticker.trim() || position.quantity <= 0) return false;
+  if (position.value <= 0 || position.costBasis <= 0) return true;
+  return (
+    Math.abs(position.costBasis - position.value) / position.value >
+    NEW_PURCHASE_TOLERANCE
+  );
+}
 
 export type CompleteAccountSnapshotDay = {
   date: string;
@@ -183,8 +203,7 @@ export function buildCompleteAccountSnapshotDays(
   for (const date of [...byDate.keys()].sort()) {
     const snapshotsByAccount = byDate.get(date)!;
     const activeAccounts = selectedAccounts.filter((accountRecordId) => {
-      const firstSnapshotDate =
-        firstSnapshotDateByAccount.get(accountRecordId);
+      const firstSnapshotDate = firstSnapshotDateByAccount.get(accountRecordId);
       return firstSnapshotDate !== undefined && firstSnapshotDate <= date;
     });
     if (
@@ -208,7 +227,39 @@ export function buildPortfolioSnapshotHistory(
   snapshots: AccountSnapshotPayload[],
   accountRecordIds: Iterable<string>,
 ): PortfolioSnapshotHistoryPoint[] {
-  return buildCompleteAccountSnapshotDays(snapshots, accountRecordIds).map(
+  // Each selected account's earliest snapshot, for the days before it.
+  const selected = new Set(accountRecordIds);
+  const firstSnapshots = new Map<string, AccountSnapshotPayload>();
+  for (const snapshot of snapshots) {
+    if (!selected.has(snapshot.accountRecordId)) continue;
+    const first = firstSnapshots.get(snapshot.accountRecordId);
+    if (
+      !first ||
+      snapshot.date < first.date ||
+      (snapshot.date === first.date && snapshot.capturedAt >= first.capturedAt)
+    ) {
+      firstSnapshots.set(snapshot.accountRecordId, snapshot);
+    }
+  }
+  const untrackedOn = (date: string) => {
+    const quantities = new Map<string, number>();
+    for (const first of firstSnapshots.values()) {
+      if (first.date <= date) continue;
+      for (const position of first.positions) {
+        if (!ownedBeforeTracking(position)) continue;
+        const ticker = position.ticker.trim().toUpperCase();
+        quantities.set(
+          ticker,
+          (quantities.get(ticker) ?? 0) + position.quantity,
+        );
+      }
+    }
+    return [...quantities]
+      .map(([ticker, quantity]) => ({ ticker, quantity }))
+      .sort((a, b) => a.ticker.localeCompare(b.ticker));
+  };
+
+  return buildCompleteAccountSnapshotDays(snapshots, selected).map(
     ({ date, snapshots: accountSnapshots }) => {
       const accounts = accountSnapshots
         .map((snapshot) => ({
@@ -252,6 +303,7 @@ export function buildPortfolioSnapshotHistory(
           }
         }
       }
+      const untracked = untrackedOn(date);
       const holdings = [...holdingMap.values()].sort(
         (a, b) => b.value - a.value || a.ticker.localeCompare(b.ticker),
       );
@@ -264,6 +316,7 @@ export function buildPortfolioSnapshotHistory(
         ),
         accounts,
         holdings,
+        ...(untracked.length > 0 ? { untracked } : {}),
       };
     },
   );

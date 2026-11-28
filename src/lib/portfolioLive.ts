@@ -408,6 +408,8 @@ export type WindowHistoryPoint = {
     quantity: number;
     value: number;
   }>;
+  /** Shares owned on this date in accounts not yet being snapshotted. */
+  untracked?: Array<{ ticker: string; quantity: number }>;
 };
 
 /**
@@ -440,7 +442,10 @@ export function buildWindowSeries(
     const point =
       points.filter((entry) => entry.date <= date).at(-1) ?? points[0];
     if (!point) return currentShares;
-    return point.holdings
+    // An account that only started being recorded later still held its
+    // shares; counting them as zero would credit them with gains only from
+    // the day recording began.
+    return [...point.holdings, ...(point.untracked ?? [])]
       .filter((holding) => holding.ticker.trim().toUpperCase() === key)
       .reduce((sum, holding) => sum + holding.quantity, 0);
   };

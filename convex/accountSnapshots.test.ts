@@ -119,11 +119,7 @@ it("builds only complete portfolio days and keeps the newest duplicate", () => {
 });
 
 it("does not require an account before its first snapshot", () => {
-  const snapshot = (
-    accountRecordId: string,
-    date: string,
-    value: number,
-  ) =>
+  const snapshot = (accountRecordId: string, date: string, value: number) =>
     createAccountSnapshotPayload({
       accountRecordId,
       accountName: accountRecordId,
@@ -190,8 +186,51 @@ it("reads a stored money market position as cash", () => {
     JSON.parse(JSON.stringify(stored)),
   )!;
 
-  expect(buildPortfolioSnapshotHistory([parsed], ["account-a"])[0]!.holdings)
-    .toEqual([
-      { ticker: "", name: "Cash", quantity: 0, value: 150, costBasis: 150 },
-    ]);
+  expect(
+    buildPortfolioSnapshotHistory([parsed], ["account-a"])[0]!.holdings,
+  ).toEqual([
+    { ticker: "", name: "Cash", quantity: 0, value: 150, costBasis: 150 },
+  ]);
+});
+
+it("reports shares an account already held before its snapshots began", () => {
+  const snapshot = (
+    accountRecordId: string,
+    date: string,
+    positions: Array<[string, number, number, number]>,
+  ) => ({
+    schemaVersion: 1 as const,
+    accountRecordId,
+    accountName: accountRecordId,
+    date,
+    capturedAt: 1,
+    positions: positions.map(([ticker, quantity, costBasis, value]) => ({
+      positionRecordId: `${accountRecordId}-${ticker}`,
+      ticker,
+      name: ticker,
+      quantity,
+      costBasis,
+      value,
+    })),
+    totalValue: positions.reduce((sum, position) => sum + position[3], 0),
+    totalCostBasis: positions.reduce((sum, position) => sum + position[2], 0),
+  });
+
+  const points = buildPortfolioSnapshotHistory(
+    [
+      snapshot("old", "2026-11-24", [["AAA", 5, 400, 500]]),
+      snapshot("old", "2026-11-25", [["AAA", 5, 400, 500]]),
+      snapshot("new", "2026-11-25", [
+        // Cost is far from the day's value: held long before tracking began.
+        ["AAA", 7, 350, 700],
+        // Cost matches the day's value: bought that day.
+        ["BBB", 3, 301, 300],
+      ]),
+    ],
+    ["old", "new"],
+  );
+
+  expect(points[0]!.untracked).toEqual([{ ticker: "AAA", quantity: 7 }]);
+  expect(points[0]!.holdings.map((holding) => holding.quantity)).toEqual([5]);
+  expect(points[1]!.untracked).toBeUndefined();
 });

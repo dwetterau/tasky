@@ -247,6 +247,29 @@ describe("multi-day window", () => {
     expect(series!.baseline).toBe(1000);
   });
 
+  it("counts shares in an account that was not being recorded yet", () => {
+    const [series] = buildWindowSeries(
+      [holding({ shares: 10 })],
+      [
+        {
+          date: "2026-11-23",
+          holdings: [{ ticker: "AAA", name: "AAA Inc", quantity: 4, value: 1 }],
+          untracked: [{ ticker: "AAA", quantity: 6 }],
+        },
+        {
+          date: "2026-11-24",
+          holdings: [
+            { ticker: "AAA", name: "AAA Inc", quantity: 10, value: 1 },
+          ],
+        },
+      ],
+      window,
+    );
+
+    // All 10 shares were held throughout, so dollars track the price change.
+    expect(series!.gains).toEqual([10, 40, 60, 80]);
+  });
+
   it("keeps the gain of a holding sold during the window", () => {
     const series = buildWindowSeries(
       [],

@@ -76,6 +76,10 @@ Alpaca's market calendar.
   session's moves use that day's share count from the account snapshots, and
   the overnight gap into a session uses the previous day's. Buying or selling
   changes how much later moves count but is not itself a gain or loss.
+- An account whose snapshots begin part-way through the window is not assumed
+  to have been empty before. Positions whose cost basis differs from their
+  value on that first day by more than 2% were evidently owned earlier and
+  count for the whole window; positions bought that day count from then.
 - Map, Bars and the header figures still use the snapshot baseline on these
   horizons, so their totals can differ slightly from the Detailed chart.
 

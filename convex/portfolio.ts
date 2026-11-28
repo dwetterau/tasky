@@ -1305,6 +1305,9 @@ const snapshotHistoryPointValidator = v.object({
       costBasis: v.number(),
     }),
   ),
+  untracked: v.optional(
+    v.array(v.object({ ticker: v.string(), quantity: v.number() })),
+  ),
 });
 
 const emptySnapshotHistory = (
