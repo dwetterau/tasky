@@ -239,10 +239,17 @@ export function IntradayChart({
       mode === "dollars"
         ? drawable.filter(({ rank }) => rank! >= ownBands)
         : [];
-    const own =
+    const own = (
       combine.length > 1
         ? drawable.filter((entry) => !combine.includes(entry))
-        : drawable;
+        : [...drawable]
+    ).sort((a, b) =>
+      // Stacked, the biggest movers sit against the zero line, matching the
+      // table's default order. Colours stay tied to position size.
+      mode === "dollars"
+        ? Math.abs(latestDollars(b.series)) - Math.abs(latestDollars(a.series))
+        : 0,
+    );
     const lineFor = (
       key: string,
       label: string,
