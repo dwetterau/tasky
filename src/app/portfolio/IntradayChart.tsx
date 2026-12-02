@@ -239,17 +239,10 @@ export function IntradayChart({
       mode === "dollars"
         ? drawable.filter(({ rank }) => rank! >= ownBands)
         : [];
-    const own = (
+    const own =
       combine.length > 1
         ? drawable.filter((entry) => !combine.includes(entry))
-        : [...drawable]
-    ).sort((a, b) =>
-      // Stacked, the biggest movers sit against the zero line, matching the
-      // table's default order. Colours stay tied to position size.
-      mode === "dollars"
-        ? Math.abs(latestDollars(b.series)) - Math.abs(latestDollars(a.series))
-        : 0,
-    );
+        : drawable;
     const lineFor = (
       key: string,
       label: string,
@@ -284,24 +277,32 @@ export function IntradayChart({
               ),
       };
     };
+    const drawn = [
+      ...own.map(({ series, rank }) =>
+        lineFor(series.key, series.label, colorFor(rank!, ownBands), [series]),
+      ),
+      ...(combine.length > 1
+        ? [
+            lineFor(
+              OTHER_KEY,
+              `Other (${combine.length})`,
+              "var(--series-other)",
+              combine.map(({ series }) => series),
+            ),
+          ]
+        : []),
+    ];
+    // Stacked, bands are laid from the zero line outward, so the smallest
+    // moves go first and the biggest gain ends up on top and the biggest loss
+    // at the bottom, like the table. Colours stay tied to position size.
+    if (mode === "dollars") {
+      drawn.sort(
+        (a, b) =>
+          Math.abs(a.points.at(-1) ?? 0) - Math.abs(b.points.at(-1) ?? 0),
+      );
+    }
     return {
-      lines: [
-        ...own.map(({ series, rank }) =>
-          lineFor(series.key, series.label, colorFor(rank!, ownBands), [
-            series,
-          ]),
-        ),
-        ...(combine.length > 1
-          ? [
-              lineFor(
-                OTHER_KEY,
-                `Other (${combine.length})`,
-                "var(--series-other)",
-                combine.map(({ series }) => series),
-              ),
-            ]
-          : []),
-      ],
+      lines: drawn,
       total: {
         baseline,
         values,
