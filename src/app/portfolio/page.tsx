@@ -1259,6 +1259,9 @@ function PortfolioContent() {
               </div>
               {chartView === "time" && liveSession && daySeries ? (
                 <IntradayChart
+                  // Keyed so hover and highlight state never carry over
+                  // between the day chart and the longer ranges.
+                  key="1d"
                   series={daySeries}
                   session={liveSession}
                   periodLabel="Day"
@@ -1268,6 +1271,7 @@ function PortfolioContent() {
                 />
               ) : detailedWindow && windowSession && windowSeries ? (
                 <IntradayChart
+                  key={horizon}
                   series={windowSeries}
                   session={windowSession}
                   periodLabel={horizon === "1w" ? "1W" : "1M"}

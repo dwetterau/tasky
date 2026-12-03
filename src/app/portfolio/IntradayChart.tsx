@@ -54,6 +54,8 @@ function formatPercent(value: number): string {
 }
 
 function formatTime(time: number, withSeconds = false): string {
+  // Formatting an invalid date throws, which would take the whole page down.
+  if (!Number.isFinite(time)) return "—";
   return new Intl.DateTimeFormat("en-US", {
     hour: "numeric",
     minute: "2-digit",
@@ -609,19 +611,24 @@ export function IntradayChart({
   const hiddenCount = allSeries.filter((series) =>
     hidden.has(series.key),
   ).length;
-  const hoverX = hoverIndex === null ? null : xFor(times[hoverIndex]!);
+  // The hovered point can outlive the data it pointed into: the path gets
+  // shorter when a new session starts, and on touch screens nothing clears
+  // the hover before the range is switched.
+  const hoverAt =
+    hoverIndex !== null && hoverIndex < times.length ? hoverIndex : null;
+  const hoverX = hoverAt === null ? null : xFor(times[hoverAt]!);
   const tooltipLines =
-    hoverIndex === null
+    hoverAt === null
       ? []
       : [...lines]
           .sort(
             (a, b) =>
-              Math.abs(b.points[hoverIndex]!) - Math.abs(a.points[hoverIndex]!),
+              Math.abs(b.points[hoverAt]!) - Math.abs(a.points[hoverAt]!),
           )
           .filter(
             (line, index) => index < TOOLTIP_ROWS || line.key === pointedKey,
           )
-          .sort((a, b) => b.points[hoverIndex]! - a.points[hoverIndex]!);
+          .sort((a, b) => b.points[hoverAt]! - a.points[hoverAt]!);
 
   return (
     <div className="flex flex-col lg:flex-row">
@@ -971,7 +978,7 @@ export function IntradayChart({
             </svg>
           ) : null}
 
-          {hoverIndex !== null && hoverX !== null ? (
+          {hoverAt !== null && hoverX !== null ? (
             <div
               className="pointer-events-none absolute top-3 z-10 w-56 rounded-lg border border-(--card-border) bg-(--card-bg) p-3 text-xs shadow-lg"
               style={
@@ -987,18 +994,18 @@ export function IntradayChart({
                       month: "short",
                       day: "numeric",
                       timeZone: NEW_YORK,
-                    }).format(new Date(times[hoverIndex]!))} · `
+                    }).format(new Date(times[hoverAt]!))} · `
                   : ""}
-                {formatTime(times[hoverIndex]!)} ET
+                {formatTime(times[hoverAt]!)} ET
               </p>
               <div className="mt-1.5 flex items-baseline justify-between gap-2 border-b border-(--card-border) pb-1.5">
                 <span className="font-semibold">
                   {hiddenCount > 0 ? "Shown total" : "Total"}
                 </span>
                 <span className="tabular-nums">
-                  {formatCurrency(total.values[hoverIndex]!)}{" "}
-                  <span className={toneClass(total.points[hoverIndex]!)}>
-                    {formatPoint(total.points[hoverIndex]!)}
+                  {formatCurrency(total.values[hoverAt]!)}{" "}
+                  <span className={toneClass(total.points[hoverAt]!)}>
+                    {formatPoint(total.points[hoverAt]!)}
                   </span>
                 </span>
               </div>
@@ -1018,7 +1025,7 @@ export function IntradayChart({
                       {line.label}
                     </span>
                     <span className="tabular-nums">
-                      {formatPoint(line.points[hoverIndex]!)}
+                      {formatPoint(line.points[hoverAt]!)}
                     </span>
                   </div>
                 ))}
