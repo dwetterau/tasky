@@ -2,7 +2,7 @@
 
 import { useAction, useQuery } from "convex/react";
 import type { FunctionArgs, FunctionReturnType } from "convex/server";
-import { useEffect, useMemo, useState, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { ResponsiveContainer, Treemap } from "recharts";
 import type { TreemapNode } from "recharts/types/chart/Treemap";
 import { api } from "../../../convex/_generated/api";
@@ -406,10 +406,20 @@ function PortfolioContent() {
     if (hiddenTickers.size > 0) setHiddenTickers(new Set());
   }
 
-  const readArgs = useMemo<{
-    snapshot: SnapshotArgs;
-    history: HistoryArgs;
-  } | null>(() => {
+  // History is only fetched as far back as the widest horizon looked at so
+  // far (plus two weeks to find a baseline before it), because every day of it
+  // costs a page of snapshot rows. "" means all of it.
+  const neededHistoryStart =
+    horizon === "total"
+      ? ""
+      : shiftDate(
+          shiftDate(shiftDate(today, horizon === "1d" ? "1w" : horizon), "1w"),
+          "1w",
+        );
+  const [historyStart, setHistoryStart] = useState(neededHistoryStart);
+  if (neededHistoryStart < historyStart) setHistoryStart(neededHistoryStart);
+
+  const scopeArgs = useMemo<(SnapshotArgs & HistoryArgs) | null>(() => {
     if (
       !portfolios ||
       portfolios.length === 0 ||
@@ -417,34 +427,22 @@ function PortfolioContent() {
     ) {
       return null;
     }
-    if (scopeMode === "all") {
-      return {
-        snapshot: { includePriceStatus: true, allPortfolios: true },
-        history: { allPortfolios: true },
-      };
-    }
+    if (scopeMode === "all") return { allPortfolios: true };
     if (scopeMode === "single") {
-      const portfolioId = selectedPortfolios[0]!._id;
-      return {
-        snapshot: { includePriceStatus: true, portfolioId },
-        history: { portfolioId },
-      };
+      return { portfolioId: selectedPortfolios[0]!._id };
     }
-    const portfolioIds = selectedPortfolios.map((portfolio) => portfolio._id);
     return {
-      snapshot: { includePriceStatus: true, portfolioIds },
-      history: { portfolioIds },
+      portfolioIds: selectedPortfolios.map((portfolio) => portfolio._id),
     };
   }, [portfolios, scopeMode, selectedPortfolios]);
 
   useEffect(() => {
-    if (!readArgs) return;
+    if (!scopeArgs) return;
     let cancelled = false;
     setIsLoading(true);
     setError(null);
     setSnapshot(null);
-    setHistory(null);
-    void getSnapshot(readArgs.snapshot)
+    void getSnapshot({ ...scopeArgs, includePriceStatus: true })
       .then((nextSnapshot) => {
         if (cancelled) return;
         setSnapshot(nextSnapshot);
@@ -464,7 +462,25 @@ function PortfolioContent() {
       .finally(() => {
         if (!cancelled) setIsLoading(false);
       });
-    void getHistory(readArgs.history)
+    return () => {
+      cancelled = true;
+    };
+  }, [getSnapshot, scopeArgs, refreshVersion]);
+
+  // Reaching further back refetches history without touching the snapshot,
+  // and keeps the shorter history on screen until the longer one arrives.
+  const historyScope = useRef<unknown>(null);
+  useEffect(() => {
+    if (!scopeArgs) return;
+    let cancelled = false;
+    if (historyScope.current !== scopeArgs) {
+      historyScope.current = scopeArgs;
+      setHistory(null);
+    }
+    void getHistory({
+      ...scopeArgs,
+      ...(historyStart ? { startDate: historyStart } : {}),
+    })
       .then((nextHistory) => {
         if (!cancelled) setHistory(nextHistory);
       })
@@ -474,7 +490,7 @@ function PortfolioContent() {
     return () => {
       cancelled = true;
     };
-  }, [getHistory, getSnapshot, readArgs, refreshVersion]);
+  }, [getHistory, historyStart, scopeArgs, refreshVersion]);
 
   // The 1D horizon runs on live prices; the snapshot stays as the source of
   // share counts and as the fallback when no live price is available.
@@ -511,6 +527,8 @@ function PortfolioContent() {
   const polledSession = useLivePortfolio(
     liveTickers,
     horizon === "1d" || detailedWindow,
+    // Longer ranges have their own history and only need the latest price.
+    horizon !== "1d",
   );
   const priceWindow = usePriceWindow(liveTickers, windowStart, detailedWindow);
 

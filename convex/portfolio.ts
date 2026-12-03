@@ -711,6 +711,8 @@ async function fetchAccountSnapshotPayloads(
 ): Promise<{ recordCount: number; snapshots: AccountSnapshotPayload[] }> {
   const params = new URLSearchParams();
   params.set("filterByFormula", `{Date} >= '${startDate}'`);
+  // Only the payload is read; leaving out the other columns keeps pages small.
+  params.append("fields[]", "Snapshot JSON");
   params.set("sort[0][field]", "Date");
   params.set("sort[0][direction]", "asc");
   const records = await fetchAirtableRecords({

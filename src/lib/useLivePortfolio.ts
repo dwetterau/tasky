@@ -12,9 +12,17 @@ const IDLE_POLL_MS = 120_000;
  * Polls live prices while `enabled`: quickly during the session, slowly when
  * the market is closed, and not at all while the tab is in the background.
  */
-export function useLivePortfolio(tickers: string[], enabled: boolean) {
+export function useLivePortfolio(
+  tickers: string[],
+  enabled: boolean,
+  /** Fetch only the latest prices, without today's price path. */
+  pricesOnly = false,
+) {
   const getIntraday = useAction(api.portfolioLive.getIntraday);
-  const [session, setSession] = useState<LiveSession | null>(null);
+  const [result, setResult] = useState<{
+    pricesOnly: boolean;
+    session: LiveSession;
+  } | null>(null);
   const key = [...new Set(tickers)].sort().join(",");
 
   useEffect(() => {
@@ -28,11 +36,14 @@ export function useLivePortfolio(tickers: string[], enabled: boolean) {
       inFlight = true;
       let delay = IDLE_POLL_MS;
       try {
-        const result = await getIntraday({ tickers: key.split(",") });
+        const result = await getIntraday({
+          tickers: key.split(","),
+          ...(pricesOnly ? { pricesOnly: true } : {}),
+        });
         if (cancelled) return;
         // A failed poll keeps the last good prices on screen.
         if (result.session) {
-          setSession(result.session);
+          setResult({ pricesOnly, session: result.session });
           if (isSessionLive(result.session)) delay = LIVE_POLL_MS;
         }
       } catch {
@@ -55,7 +66,10 @@ export function useLivePortfolio(tickers: string[], enabled: boolean) {
       clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [enabled, getIntraday, key]);
+  }, [enabled, getIntraday, key, pricesOnly]);
 
-  return enabled && key ? session : null;
+  // A result fetched in the other mode has the wrong shape for this one.
+  return enabled && key && result?.pricesOnly === pricesOnly
+    ? result.session
+    : null;
 }

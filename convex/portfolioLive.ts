@@ -138,7 +138,14 @@ const unavailable = (message: string) => ({
  * portfolio page polls this while its 1D view is open; nothing is stored.
  */
 export const getIntraday = action({
-  args: { tickers: v.array(v.string()) },
+  args: {
+    tickers: v.array(v.string()),
+    /**
+     * Skip today's price path and return only the latest prices, for callers
+     * that already have the history and just need it kept current.
+     */
+    pricesOnly: v.optional(v.boolean()),
+  },
   returns: v.object({
     status: v.union(v.literal("ok"), v.literal("unavailable")),
     message: v.optional(v.string()),
@@ -200,6 +207,17 @@ export const getIntraday = action({
       const hours = sessionHours(snapshots, calendar)!;
       const preview = buildIntradaySession(snapshots, {}, now, calendar);
       if (!preview) return unavailable("No live prices for these holdings.");
+
+      if (args.pricesOnly) {
+        return {
+          status: "ok" as const,
+          session: {
+            ...preview,
+            times: [],
+            quotes: preview.quotes.map((quote) => ({ ...quote, prices: [] })),
+          },
+        };
+      }
 
       const bars =
         now >= hours.extendedOpen

@@ -5,7 +5,9 @@ import { useEffect, useState } from "react";
 import { api } from "../../convex/_generated/api";
 import type { PriceWindowInput } from "./portfolioLive";
 
-const REFRESH_MS = 60_000;
+// The bars are 15 or 30 minutes wide and the live price fills in between, so
+// the full history only needs an occasional refresh.
+const REFRESH_MS = 5 * 60_000;
 
 export type PriceWindowState =
   | { status: "loading" }
@@ -13,8 +15,8 @@ export type PriceWindowState =
   | { status: "ok"; window: PriceWindowInput };
 
 /**
- * Loads several days of price history while `enabled`, refreshing each minute
- * so newly finished bars appear. The live price in between comes from
+ * Loads several days of price history while `enabled`, refreshing every few
+ * minutes so newly finished bars appear. The live price in between comes from
  * useLivePortfolio.
  */
 export function usePriceWindow(
