@@ -45,8 +45,11 @@ const AIRTABLE_THROTTLE_MS = 220;
 const AIRTABLE_MAX_RETRIES = 3;
 const PRICE_SYNC_LEASE_MS = 30 * 60_000;
 // How long a history read trusts the cache before asking Airtable for newer
-// days, and how many days back it re-reads in case they were updated.
-const SNAPSHOT_CACHE_RECHECK_MS = 60_000;
+// days, and how many days back it re-reads in case they were updated. A sync
+// marks the cache stale itself, so the recheck only has to catch snapshots
+// edited directly in Airtable; each one re-reads every account's recent month
+// documents, which is why it is hours rather than minutes.
+const SNAPSHOT_CACHE_RECHECK_MS = 6 * 60 * 60_000;
 const SNAPSHOT_CACHE_REREAD_DAYS = 3;
 const getTimezoneInternal = makeFunctionReference<
   "query",
@@ -754,8 +757,9 @@ async function fetchAccountSnapshotPayloads(
 /**
  * Account snapshots from a date onward, served from the Convex cache.
  *
- * Airtable is only asked for days near the end of the cache, and at most once
- * a minute; the first read for a base copies everything. A snapshot changed
+ * Airtable is only asked for days near the end of the cache, and only after a
+ * sync or every few hours; the first read for a base copies everything. A
+ * snapshot changed
  * in Airtable further back than the re-read window is not picked up until
  * the cache is rebuilt (see rebuildSnapshotCache).
  */
