@@ -353,6 +353,47 @@ export default defineSchema({
   })
     .index("by_user", ["userId"])
     .index("by_user_view", ["userId", "airtableViewId"]),
+  // A cache of Airtable account snapshots: one document per account and
+  // month, so years of daily history can be read without paging Airtable.
+  portfolioSnapshotMonths: defineTable({
+    userId: v.string(),
+    accountRecordId: v.string(),
+    month: v.string(), // YYYY-MM
+    days: v.array(
+      v.object({
+        date: v.string(),
+        accountName: v.string(),
+        capturedAt: v.number(),
+        totalValue: v.number(),
+        totalCostBasis: v.number(),
+        source: v.optional(
+          v.union(
+            v.literal("price_history"),
+            v.literal("carried_forward"),
+            v.literal("statement"),
+          ),
+        ),
+        positions: v.array(
+          v.object({
+            ticker: v.string(),
+            name: v.string(),
+            quantity: v.number(),
+            value: v.number(),
+            costBasis: v.number(),
+          }),
+        ),
+      }),
+    ),
+  }).index("by_user_account_month", ["userId", "accountRecordId", "month"]),
+  portfolioSnapshotCacheStates: defineTable({
+    userId: v.string(),
+    // The Airtable base the cache was built from; another base starts over.
+    baseId: v.string(),
+    // Latest snapshot date cached so far.
+    cachedThrough: v.string(),
+    // When Airtable was last asked for newer days (ms).
+    checkedAt: v.number(),
+  }).index("by_user", ["userId"]),
   portfolioSyncStates: defineTable({
     userId: v.string(),
     lastSyncedAt: v.number(),

@@ -28,6 +28,11 @@ import {
   type BackfillPosition,
   type PriceHistoryRow,
 } from "./lib/snapshotBackfill";
+import {
+  batchMonths,
+  fromCachedDay,
+  groupSnapshotsByMonth,
+} from "./lib/snapshotCache";
 import type { Id } from "./_generated/dataModel";
 
 const POSITIONS_TABLE = "Positions";
@@ -39,6 +44,10 @@ const AIRTABLE_BATCH_SIZE = 10;
 const AIRTABLE_THROTTLE_MS = 220;
 const AIRTABLE_MAX_RETRIES = 3;
 const PRICE_SYNC_LEASE_MS = 30 * 60_000;
+// How long a history read trusts the cache before asking Airtable for newer
+// days, and how many days back it re-reads in case they were updated.
+const SNAPSHOT_CACHE_RECHECK_MS = 60_000;
+const SNAPSHOT_CACHE_REREAD_DAYS = 3;
 const getTimezoneInternal = makeFunctionReference<
   "query",
   { userId: string },
@@ -742,6 +751,81 @@ async function fetchAccountSnapshotPayloads(
   return { recordCount: records.length, snapshots };
 }
 
+/**
+ * Account snapshots from a date onward, served from the Convex cache.
+ *
+ * Airtable is only asked for days near the end of the cache, and at most once
+ * a minute; the first read for a base copies everything. A snapshot changed
+ * in Airtable further back than the re-read window is not picked up until
+ * the cache is rebuilt (see rebuildSnapshotCache).
+ */
+async function readCachedAccountSnapshots(
+  ctx: ActionCtx,
+  userId: string,
+  credentials: PortfolioCredentials,
+  accountRecordIds: Iterable<string>,
+  startDate: string,
+): Promise<AccountSnapshotPayload[]> {
+  let state = await ctx.runQuery(internal.portfolioSnapshotCache.getState, {
+    userId,
+  });
+  if (state && state.baseId !== credentials.baseId) {
+    while (
+      await ctx.runMutation(internal.portfolioSnapshotCache.clearBatch, {
+        userId,
+      })
+    ) {
+      // Keep clearing until nothing is left.
+    }
+    state = null;
+  }
+  const now = Date.now();
+  if (!state || now - state.checkedAt > SNAPSHOT_CACHE_RECHECK_MS) {
+    const { recordCount, snapshots } = await fetchAccountSnapshotPayloads(
+      credentials,
+      state
+        ? subtractDays(state.cachedThrough, SNAPSHOT_CACHE_REREAD_DAYS)
+        : "0000-01-01",
+    );
+    if (recordCount > 0 && snapshots.length === 0) {
+      throw new Error("Account snapshot rows contain invalid JSON.");
+    }
+    for (const months of batchMonths(groupSnapshotsByMonth(snapshots))) {
+      await ctx.runMutation(internal.portfolioSnapshotCache.upsertMonths, {
+        userId,
+        months,
+      });
+    }
+    const latestDate = snapshots.reduce(
+      (latest, snapshot) => (snapshot.date > latest ? snapshot.date : latest),
+      state?.cachedThrough ?? "0000-01-01",
+    );
+    await ctx.runMutation(internal.portfolioSnapshotCache.setState, {
+      userId,
+      state: {
+        baseId: credentials.baseId,
+        cachedThrough: latestDate,
+        checkedAt: now,
+      },
+    });
+  }
+
+  const fromMonth = startDate.slice(0, 7);
+  const snapshots: AccountSnapshotPayload[] = [];
+  for (const accountRecordId of new Set(accountRecordIds)) {
+    const days = await ctx.runQuery(
+      internal.portfolioSnapshotCache.readAccountDays,
+      { userId, accountRecordId, fromMonth },
+    );
+    for (const day of days) {
+      if (day.date >= startDate) {
+        snapshots.push(fromCachedDay(accountRecordId, day));
+      }
+    }
+  }
+  return snapshots;
+}
+
 export async function readPortfolioSnapshotHistories(
   ctx: ActionCtx,
   userId: string,
@@ -1389,19 +1473,14 @@ async function loadSnapshotHistory(
         points: [],
       };
     }
-    const { recordCount, snapshots } = await fetchAccountSnapshotPayloads(
+    const snapshots = await readCachedAccountSnapshots(
+      ctx,
+      userId,
       { apiKey, baseId },
+      accountRecordIds,
       startDate,
     );
     const points = buildPortfolioSnapshotHistory(snapshots, accountRecordIds);
-
-    if (recordCount > 0 && snapshots.length === 0) {
-      return emptySnapshotHistory(
-        "airtable_error",
-        "Account snapshot rows contain invalid JSON.",
-        startDate,
-      );
-    }
 
     return {
       status: "ok" as const,
@@ -1720,6 +1799,10 @@ export async function syncPortfolioForUser(
         userId,
         lastSyncedAt: Date.now(),
       });
+      // The sync just wrote today's snapshots; the next read should see them.
+      await ctx.runMutation(internal.portfolioSnapshotCache.markStale, {
+        userId,
+      });
     }
     return result;
   } finally {
@@ -1973,5 +2056,25 @@ export const backfillSnapshots = internalAction({
       created,
       updated,
     };
+  },
+});
+
+/**
+ * Empties a user's snapshot history cache so the next read copies everything
+ * from Airtable again. Run it after changing snapshots older than a few days
+ * in Airtable, for example after loading a backfill.
+ */
+export const rebuildSnapshotCache = internalAction({
+  args: { userId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { userId }) => {
+    while (
+      await ctx.runMutation(internal.portfolioSnapshotCache.clearBatch, {
+        userId,
+      })
+    ) {
+      // Keep clearing until nothing is left.
+    }
+    return null;
   },
 });
