@@ -58,6 +58,7 @@ convex/
   tags.ts                 # Tag CRUD with recursive hierarchy management
   http.ts                 # HTTP routes for auth callbacks
   webhookForwards.ts      # Per-user inbound webhooks forwarded to Claude routines (docs/webhook-forwards.md)
+  askClaude.ts            # "Ask Claude": fires the user's own Claude routine with a question (docs/ask-claude.md)
 ```
 
 ## Data model (convex/schema.ts)

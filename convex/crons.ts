@@ -31,4 +31,10 @@ crons.daily(
   internal.webhookForwards.cleanupDeliveries,
   {},
 );
+crons.daily(
+  "clean Ask Claude history",
+  { hourUTC: 8, minuteUTC: 55 },
+  internal.askClaude.cleanup,
+  {},
+);
 export default crons;

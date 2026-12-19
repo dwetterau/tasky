@@ -14,6 +14,8 @@ import {
 } from "./mcpScopes";
 import type { Id } from "./_generated/dataModel";
 import {
+  askClaudeToolDescriptors,
+  handleConfirmAskClaudeTool,
   jsonResponse,
   mcpError,
   mcpToolResult,
@@ -832,6 +834,7 @@ function getToolsList() {
     ...signalToolDescriptors,
     ...scorecardToolDescriptors,
     ...widgetToolDescriptors,
+    ...askClaudeToolDescriptors,
   ];
 }
 
@@ -1004,6 +1007,13 @@ const mcpServerHandler = httpAction(async (ctx, req) => {
               rpcId,
               sessionUserId,
               parsedScopes,
+              params.arguments
+            ),
+          confirmAskClaude: () =>
+            handleConfirmAskClaudeTool(
+              (args) => ctx.runMutation(internal.askClaude.confirmFromMcp, args),
+              rpcId,
+              sessionUserId,
               params.arguments
             ),
           ...Object.fromEntries(

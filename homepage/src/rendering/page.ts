@@ -1,6 +1,7 @@
 import { calendar, withFreshness, type Feed } from "@tasky/home-feed";
 import { moduleFor, renderModule } from "../modules/registry";
 import { escapeHtml as e, sourceTime } from "./html";
+import { askScriptVersion } from "./ask";
 
 export const styles = `
 :root {
@@ -37,6 +38,18 @@ button:focus-visible,
 summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 4px;
+}
+.ask-launch {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  padding: 8px 14px;
+  border: 1px solid var(--ink);
+  border-radius: 999px;
+  background: var(--paper);
+  font-size: 13px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .paper {
   max-width: 1280px;
@@ -1129,6 +1142,8 @@ export function shell(
     fixture?: boolean;
     script?: boolean;
     showSignOut?: boolean;
+    /** Tasky settings URL; present only on a signed-in edition. */
+    askSetupUrl?: string;
   } = {},
 ) {
   const greeting = options.firstName ? `Hello, ${options.firstName}` : "Hello";
@@ -1173,6 +1188,9 @@ export function shell(
           </header>
           <!--FRESHNESS-->${content}
         </div>
+        ${options.askSetupUrl
+          ? `<button class="ask-launch" type="button" data-ask="/assets/ask.js?v=${askScriptVersion}" data-ask-setup="${e(options.askSetupUrl)}">Ask Claude</button>`
+          : ""}
       </body>
     </html>`;
 }
@@ -1256,6 +1274,7 @@ export function renderEdition(
     generated: `<time datetime="${new Date(feed.publishedAt).toISOString()}">${e(new Intl.DateTimeFormat("en-US", { timeZone: feed.timezone, hour: "numeric", minute: "2-digit", timeZoneName: "short" }).format(feed.publishedAt))}</time>`,
     fixture,
     script: true,
+    askSetupUrl: `${taskyOrigin}/settings#ask-claude`,
   });
 }
 /** Delivery-time notice only when a source is past maxAge. Stale last-good
@@ -1845,6 +1864,45 @@ export const browserScript = `
         portfolioSortKey + ":" + portfolioSortDirection,
       );
     } catch {}
+  });
+  // Ask Claude: only the selection is read here. The dialog is a separate
+  // script fetched on the first click, so page loads carry none of it.
+  const readAskContext = () => {
+    const selection = getSelection();
+    const text = selection ? selection.toString().trim() : "";
+    const node = text ? selection.anchorNode : null;
+    const element = node instanceof Element ? node : node?.parentElement;
+    return {
+      text,
+      label: element?.closest(".module")?.getAttribute("aria-label") || "",
+    };
+  };
+  let askContext = null;
+  document.addEventListener("pointerdown", (event) => {
+    // Pressing the button can clear the selection, so read it first.
+    if (event.target instanceof Element && event.target.closest("[data-ask]"))
+      askContext = readAskContext();
+  });
+  document.addEventListener("click", (event) => {
+    const button =
+      event.target instanceof Element && event.target.closest("[data-ask]");
+    if (!(button instanceof HTMLElement)) return;
+    const context = askContext || readAskContext();
+    askContext = null;
+    if (window.taskyAsk) {
+      window.taskyAsk(context, button);
+      return;
+    }
+    const loading = Boolean(window.taskyAskPending);
+    window.taskyAskPending = [context, button];
+    if (loading) return;
+    const script = document.createElement("script");
+    script.src = button.dataset.ask;
+    script.onerror = () => {
+      window.taskyAskPending = null;
+      script.remove();
+    };
+    document.head.append(script);
   });
   let revision = Number(document.body.dataset.revision);
   let failures = 0;

@@ -134,6 +134,24 @@ sync is already running does nothing. One run reads all configured portfolio
 views, fetches each ticker once, updates every unique Airtable Position record,
 and publishes one new edition.
 
+## Ask Claude
+
+The **Ask Claude** button sends a question, plus the selected text or the
+chosen widget's visible text, to the signed-in user's own Claude routine and
+shows a link to the session it starts. Answers and follow-ups happen in that
+session on claude.ai. Setup and the routine prompt are in Tasky Settings; see
+`../docs/ask-claude.md`.
+
+Page loads are unchanged. The edition HTML carries only the button, and
+`home.js` only reads the selection. The dialog (`src/rendering/ask.ts`, with
+its own styles) is a separate public script fetched on the first click. Recent
+asks are kept in the browser's local storage; nothing about asks is published
+into the KV edition.
+
+`POST /api/ask` checks the origin and homepage session, then calls Convex
+`POST /api/homepage/ask` with the provisioning signature and the session's user
+ID. The request body can never name a user, routine or token.
+
 ## Authentication
 
 The client ID is explicitly configured as `tasky-homepage` in both places:

@@ -35,6 +35,7 @@ import {
   freshnessBanner,
   shell,
 } from "./rendering/page";
+import { ASK_LIMITS, askScript, askScriptVersion } from "./rendering/ask";
 import { taskyService } from "./ingestion/tasky-service";
 
 export { UserPublisher } from "./publishing/publisher";
@@ -124,15 +125,21 @@ export async function handleRequest(
   // Aliases are rejected rather than inadvertently becoming alternative login origins.
   if (url.origin !== origin(env.HOME_ORIGIN))
     return privateResponse("Unknown homepage host", 421, "text/plain");
-  if (request.method === "GET" && url.pathname === "/assets/home.js") {
+  const asset = (
+    {
+      "/assets/home.js": [browserScript, browserScriptVersion],
+      "/assets/ask.js": [askScript, askScriptVersion],
+    } as Record<string, [string, string] | undefined>
+  )[url.pathname];
+  if (request.method === "GET" && asset) {
     const response = privateResponse(
-      browserScript,
+      asset[0],
       200,
       "text/javascript; charset=utf-8",
     );
     response.headers.set(
       "cache-control",
-      url.searchParams.get("v") === browserScriptVersion
+      url.searchParams.get("v") === asset[1]
         ? "public, max-age=31536000, immutable"
         : "public, max-age=0, must-revalidate",
     );
@@ -359,6 +366,44 @@ export async function handleRequest(
     if (request.headers.get("accept") === "application/json")
       return json({ ok: true, started: result.started });
     return redirect("/");
+  }
+  if (request.method === "POST" && url.pathname === "/api/ask") {
+    csrf(request, env);
+    const session = await verifySession(
+      env,
+      readCookie(request, SESSION_COOKIE),
+    );
+    if (!session) return json({ error: "Sign in required" }, 401);
+    const input: unknown = JSON.parse(
+      await limitedBody(request, ASK_LIMITS.body),
+    );
+    const field = (name: string, max: number) => {
+      const value = (input as Record<string, unknown> | null)?.[name];
+      return typeof value === "string" ? value.trim().slice(0, max) : "";
+    };
+    const question = field("question", ASK_LIMITS.question + 1);
+    if (!question || question.length > ASK_LIMITS.question)
+      return json({ error: "Invalid question" }, 400);
+    const clientKey = field("clientKey", 65);
+    // The user is always the session's; nothing in the body can name another
+    // account or a routine.
+    try {
+      return json(
+        await taskyService<{ status: string; sessionUrl?: string }>(
+          env,
+          "/api/homepage/ask",
+          {
+            userId: session.userId,
+            question,
+            contextLabel: field("contextLabel", ASK_LIMITS.contextLabel),
+            contextText: field("contextText", ASK_LIMITS.contextText),
+            clientKey: /^[\w-]{8,64}$/.test(clientKey) ? clientKey : undefined,
+          },
+        ),
+      );
+    } catch {
+      return json({ status: "failed" }, 502);
+    }
   }
   if (request.method !== "GET")
     return json({ error: "Method not allowed" }, 405);

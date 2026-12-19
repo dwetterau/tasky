@@ -558,6 +558,43 @@ export default defineSchema({
     .index("by_forward_dedupe", ["forwardId", "dedupeKey"])
     .index("by_received", ["receivedAt"]),
 
+  // One "Ask Claude" routine per user (see convex/askClaude.ts). The routine
+  // token is encrypted with the apiKeys cipher and never leaves the backend.
+  askClaudeConfigs: defineTable({
+    userId: v.string(),
+    routineId: v.string(), // trig_...
+    encryptedToken: v.string(),
+    iv: v.string(),
+    updatedAt: v.number(),
+    // Connector check: the routine must call the MCP confirm tool with a
+    // one-time code, proving its session has this user's Tasky connector.
+    verifyCodeHash: v.optional(v.string()),
+    verifyRequestedAt: v.optional(v.number()),
+    verifyError: v.optional(v.string()),
+    verifiedAt: v.optional(v.number()),
+  }).index("by_user", ["userId"]),
+
+  // Questions sent to the user's routine. Each row is one Claude session.
+  claudeAsks: defineTable({
+    userId: v.string(),
+    source: v.union(v.literal("homepage"), v.literal("tasky")),
+    question: v.string(),
+    contextLabel: v.optional(v.string()), // e.g. the homepage widget title
+    contextText: v.optional(v.string()), // what the user had selected
+    clientKey: v.optional(v.string()), // caller-supplied retry key
+    status: v.union(
+      v.literal("pending"),
+      v.literal("started"),
+      v.literal("failed"),
+    ),
+    sessionUrl: v.optional(v.string()),
+    error: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index("by_user_created", ["userId", "createdAt"])
+    .index("by_user_key", ["userId", "clientKey"])
+    .index("by_created", ["createdAt"]),
+
   apiKeys: defineTable({
     userId: v.string(),
     name: v.string(),

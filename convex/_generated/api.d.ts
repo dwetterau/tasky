@@ -10,6 +10,7 @@
 
 import type * as agents from "../agents.js";
 import type * as apiKeys from "../apiKeys.js";
+import type * as askClaude from "../askClaude.js";
 import type * as auth from "../auth.js";
 import type * as captures from "../captures.js";
 import type * as crons from "../crons.js";
@@ -79,6 +80,7 @@ import type {
 declare const fullApi: ApiFromModules<{
   agents: typeof agents;
   apiKeys: typeof apiKeys;
+  askClaude: typeof askClaude;
   auth: typeof auth;
   captures: typeof captures;
   crons: typeof crons;

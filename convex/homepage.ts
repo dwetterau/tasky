@@ -26,6 +26,15 @@ import {
   homepageHeaders,
   verifyHomepageRequest,
 } from "./lib/homepageTransport";
+import {
+  beginAsk,
+  outcomeOfExisting,
+  type AskOutcome,
+  type BeginAskResult,
+} from "./askClaude";
+
+// Enough for a question plus the selected text, JSON-escaped.
+const ASK_BODY_LIMIT = 32_768;
 
 /**
  * Crash-recovery window for a homepage price sync. Keep this comfortably
@@ -396,6 +405,22 @@ export const beginPriceSync = internalMutation({
   },
 });
 
+/** Records a homepage "Ask Claude" question for an enrolled user. */
+export const beginHomepageAsk = internalMutation({
+  args: {
+    userId: v.string(),
+    question: v.string(),
+    contextLabel: v.optional(v.string()),
+    contextText: v.optional(v.string()),
+    clientKey: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<BeginAskResult> => {
+    const row = await enrolledHomepageUser(ctx, args.userId);
+    if (!row?.enabled) throw new Error("Not enrolled");
+    return await beginAsk(ctx, { ...args, source: "homepage" });
+  },
+});
+
 export const priceSyncOwned = internalQuery({
   args: { userId: v.string(), startedAt: v.number() },
   returns: v.boolean(),
@@ -453,7 +478,7 @@ export const runPriceSync = internalAction({
 /** Only the homepage Worker can call these routes. Requests are HMAC-signed
  * with the provisioning secret and scoped to an enrolled user id. */
 export async function handleHomepageService(
-  ctx: Pick<ActionCtx, "runQuery" | "runMutation">,
+  ctx: Pick<ActionCtx, "runQuery" | "runMutation" | "runAction">,
   request: Request,
 ) {
   const headers = {
@@ -461,7 +486,9 @@ export async function handleHomepageService(
     "content-type": "application/json",
   };
   try {
-    if (Number(request.headers.get("content-length") || 0) > 2048)
+    const path = new URL(request.url).pathname;
+    const limit = path === "/api/homepage/ask" ? ASK_BODY_LIMIT : 2048;
+    if (Number(request.headers.get("content-length") || 0) > limit)
       return new Response("{}", { status: 413, headers });
     const reader = request.body?.getReader();
     const chunks: Uint8Array[] = [];
@@ -471,7 +498,7 @@ export async function handleHomepageService(
         const { value, done } = await reader.read();
         if (done) break;
         size += value.byteLength;
-        if (size > 2048) {
+        if (size > limit) {
           await reader.cancel();
           return new Response("{}", { status: 413, headers });
         }
@@ -494,7 +521,6 @@ export async function handleHomepageService(
       return new Response("{}", { status: 401, headers });
     const input = JSON.parse(body);
     const userId = identitySchema.parse(input.userId);
-    const path = new URL(request.url).pathname;
     if (path === "/api/homepage/enroll") {
       const timezone = timezoneSchema.parse(input.timezone);
       const result = await ctx.runMutation(internal.homepage.enroll, {
@@ -508,6 +534,29 @@ export async function handleHomepageService(
         userId,
       });
       return new Response(JSON.stringify(result), { headers });
+    }
+    if (path === "/api/homepage/ask") {
+      const text = (value: unknown) =>
+        typeof value === "string" ? value : undefined;
+      const begun: BeginAskResult = await ctx.runMutation(
+        internal.homepage.beginHomepageAsk,
+        {
+          userId,
+          question: String(input.question ?? ""),
+          contextLabel: text(input.contextLabel),
+          contextText: text(input.contextText),
+          clientKey: text(input.clientKey),
+        },
+      );
+      // The fire runs here rather than on the scheduler so the homepage gets
+      // the session link in this response and never has to poll for it.
+      const outcome: AskOutcome =
+        begun.status === "created"
+          ? await ctx.runAction(internal.askClaude.fire, { askId: begun.askId })
+          : begun.status === "existing"
+            ? outcomeOfExisting(begun)
+            : begun;
+      return new Response(JSON.stringify(outcome), { headers });
     }
     return new Response("{}", { status: 404, headers });
   } catch {

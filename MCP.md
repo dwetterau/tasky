@@ -637,3 +637,9 @@ If adding a non-tool endpoint:
 - Add explicit scope checks for every new tool, even if "obvious".
 - Favor backward-compatible schema evolution (new optional args over breaking changes).
 - Add tests before broadening scope semantics.
+
+## Ask Claude connector check
+
+`confirmAskClaude({ code })` confirms a connector check started from Settings →
+Ask Claude. It needs no scope and only confirms a code issued to the calling
+session's own user. See `docs/ask-claude.md`.

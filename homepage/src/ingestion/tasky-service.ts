@@ -5,8 +5,9 @@ export async function taskyService<T>(
   env: Env,
   path:
     | "/api/homepage/enroll"
-    | "/api/homepage/sync-prices",
-  body: { userId: string; timezone?: string },
+    | "/api/homepage/sync-prices"
+    | "/api/homepage/ask",
+  body: { userId: string } & Record<string, string | undefined>,
 ): Promise<T> {
   const serialized = JSON.stringify(body);
   const response = await fetch(`${origin(env.TASKY_ISSUER)}${path}`, {

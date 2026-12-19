@@ -10,6 +10,7 @@ import { SignIn } from "../../components/SignIn";
 import { useAuthSession } from "@/lib/useAuthSession";
 import { useTrackedMutation } from "@/lib/useTrackedMutation";
 import { WebhookForwardsSettings } from "../../components/WebhookForwardsSettings";
+import { AskClaudeSettings } from "../../components/AskClaudeSettings";
 
 type ApiKeyType =
   | "github"
@@ -407,6 +408,8 @@ function SettingsContent() {
             </div>
           )}
         </div>
+
+        <AskClaudeSettings />
 
         <WebhookForwardsSettings />
 
