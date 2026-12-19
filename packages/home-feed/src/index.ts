@@ -10,6 +10,9 @@ export const LIMITS = {
   captures: 6,
   signals: 12,
   scorecards: 8,
+  // Tasky allows 8 portfolios (MAX_PORTFOLIOS_PER_USER in
+  // convex/portfolios.ts); the feed adds an "All" entry when there are several.
+  portfolios: 9,
   portfolioHoldings: 20,
   portfolioHistoryPoints: 90,
   text: 240,
@@ -152,7 +155,7 @@ export const namedPortfolioSchema = z
 export const portfolioPayloadSchema = z
   .object({
     ...portfolioDataFields,
-    portfolios: z.array(namedPortfolioSchema).max(6).optional(),
+    portfolios: z.array(namedPortfolioSchema).max(LIMITS.portfolios).optional(),
   })
   .strict();
 export type PortfolioPayload = z.infer<typeof portfolioPayloadSchema>;
