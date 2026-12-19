@@ -125,7 +125,7 @@ describe("homepage ask route", () => {
       routine: routineUrl("trig_01ROUTINEB"),
       routineToken: "sk-ant-oat01-synthetic-b",
     });
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       status: 200,
       body: {
         status: "started",
@@ -133,6 +133,9 @@ describe("homepage ask route", () => {
       },
     });
     expect(calls).toHaveLength(1);
+    expect(calls[0].text).toContain(
+      `answerAskClaude tool, using askId ${result.body.askId}.`,
+    );
     expect(calls[0].url).toBe(routineUrl("trig_01ROUTINEA"));
     expect(calls[0].authorization).toBe("Bearer sk-ant-oat01-synthetic-a");
     expect(calls[0].text).toContain("Question:\nWhat is due this week?");
@@ -231,6 +234,34 @@ describe("homepage ask route", () => {
       "started",
     );
     expect(calls).toHaveLength(1);
+  });
+});
+
+describe("answers", () => {
+  it("accepts an answer only from the asker's own MCP session and shows it only to them", async () => {
+    const t = convexTest(schema, modules);
+    await setUp(t, "a");
+    await setUp(t, "b");
+    stubFetch(() => fired());
+    const { askId } = (await postAsk(t, { userId: "a", question: "Mine?" })).body;
+    const answer = (userId: string, id: string, text = "From " + userId) =>
+      t.mutation(internal.askClaude.answerFromMcp, {
+        userId,
+        askId: id,
+        answer: text,
+      });
+    const status = (userId: string) =>
+      t.query(internal.homepage.homepageAskStatus, { userId, askIds: [askId, "nonsense"] });
+    expect(await answer("b", askId)).toEqual({ saved: false });
+    expect(await answer("a", "not-an-id")).toEqual({ saved: false });
+    expect((await status("a")).asks).toMatchObject([{ id: askId, answer: null }]);
+    expect(await answer("a", askId, "  Two tasks are due.  ")).toEqual({ saved: true });
+    expect((await status("a")).asks).toMatchObject([
+      { id: askId, status: "started", answer: "Two tasks are due." },
+    ]);
+    // Another enrolled user asking for the same ID learns nothing.
+    expect(await status("b")).toEqual({ asks: [] });
+    await expect(status("c")).rejects.toThrow();
   });
 });
 

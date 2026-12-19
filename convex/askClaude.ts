@@ -28,6 +28,8 @@ export const ASK_LIMITS = {
   contextLabel: 120,
   contextText: 6000,
   clientKey: 64,
+  answer: 8000,
+  statusIds: 5,
   // Below the routine API's 30 fires/hour so a connector check still fits.
   perHour: 20,
 } as const;
@@ -49,7 +51,7 @@ export type BeginAskResult =
     };
 
 export type AskOutcome =
-  | { status: "started"; sessionUrl: string }
+  | { status: "started"; askId: Id<"claudeAsks">; sessionUrl: string }
   | { status: "pending" }
   | { status: "failed" }
   | { status: "not_configured" }
@@ -105,6 +107,9 @@ export function askText(ask: {
     `Ask ID: ${ask.id}`,
     `Asked from: ${from}${ask.contextLabel ? ` — ${ask.contextLabel}` : ""}`,
     `Asked at: ${new Date(ask.createdAt).toISOString()}`,
+    "",
+    "When you have the answer, send it with the Tasky connector's",
+    `answerAskClaude tool, using askId ${ask.id}.`,
     "",
     "Question:",
     ask.question,
@@ -242,7 +247,11 @@ export function outcomeOfExisting(
   result: Extract<BeginAskResult, { status: "existing" }>,
 ): AskOutcome {
   if (result.state === "started" && result.sessionUrl) {
-    return { status: "started", sessionUrl: result.sessionUrl };
+    return {
+      status: "started",
+      askId: result.askId,
+      sessionUrl: result.sessionUrl,
+    };
   }
   return { status: result.state === "pending" ? "pending" : "failed" };
 }
@@ -302,7 +311,7 @@ export const fire = internalAction({
       ...result,
     });
     return "sessionUrl" in result
-      ? { status: "started", sessionUrl: result.sessionUrl }
+      ? { status: "started", askId, sessionUrl: result.sessionUrl }
       : { status: "failed" };
   },
 });
@@ -344,8 +353,46 @@ export const list = query({
       status: row.status,
       sessionUrl: row.sessionUrl ?? null,
       error: row.error ?? null,
+      answer: row.answer ?? null,
       createdAt: row.createdAt,
     }));
+  },
+});
+
+/** Current state of the given asks, limited to those `userId` owns. */
+export async function askStatuses(
+  ctx: Pick<QueryCtx, "db">,
+  userId: string,
+  askIds: string[],
+) {
+  const asks = [];
+  for (const raw of askIds.slice(0, ASK_LIMITS.statusIds)) {
+    const id = ctx.db.normalizeId("claudeAsks", raw);
+    const row = id ? await ctx.db.get(id) : null;
+    if (!row || row.userId !== userId) continue;
+    asks.push({
+      id: row._id,
+      status: row.status,
+      sessionUrl: row.sessionUrl ?? null,
+      answer: row.answer ?? null,
+    });
+  }
+  return { asks };
+}
+
+/** Called by the MCP tool. `userId` is the MCP session's user, so a session
+ * can only answer questions asked by the account whose connector it holds. */
+export const answerFromMcp = internalMutation({
+  args: { userId: v.string(), askId: v.string(), answer: v.string() },
+  handler: async (ctx, args): Promise<{ saved: boolean }> => {
+    const id = ctx.db.normalizeId("claudeAsks", args.askId.trim());
+    const row = id ? await ctx.db.get(id) : null;
+    if (!row || row.userId !== args.userId) return { saved: false };
+    await ctx.db.patch(row._id, {
+      answer: args.answer.trim().slice(0, ASK_LIMITS.answer),
+      answeredAt: Date.now(),
+    });
+    return { saved: true };
   },
 });
 

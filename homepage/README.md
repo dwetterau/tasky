@@ -136,21 +136,27 @@ and publishes one new edition.
 
 ## Ask Claude
 
-The **Ask Claude** button sends a question, plus the selected text or the
-chosen widget's visible text, to the signed-in user's own Claude routine and
-shows a link to the session it starts. Answers and follow-ups happen in that
-session on claude.ai. Setup and the routine prompt are in Tasky Settings; see
+Highlighting text shows an **Ask Claude** tooltip under the selection. It opens
+a chat that sends each question, with the highlighted text, to the signed-in
+user's own Claude routine. The routine sends its answer back through the Tasky
+MCP connector and the chat shows it, with a link to the claude.ai session for
+longer follow-ups. Setup and the routine prompt are in Tasky Settings; see
 `../docs/ask-claude.md`.
 
-Page loads are unchanged. The edition HTML carries only the button, and
-`home.js` only reads the selection. The dialog (`src/rendering/ask.ts`, with
-its own styles) is a separate public script fetched on the first click. Recent
-asks are kept in the browser's local storage; nothing about asks is published
-into the KV edition.
+Page loads are unchanged. The edition HTML carries only the hidden tooltip
+button, and `home.js` only positions it and reads the selection. The chat
+(`src/rendering/ask.ts`, with its own styles) is a separate public script
+fetched on the first click. The last 12 turns are kept in the browser's local
+storage; nothing about asks is published into the KV edition. The chat checks
+for answers every five seconds only while it is open and an answer is
+outstanding. A follow-up about the same highlight starts a new session and
+includes the earlier turns as context.
 
-`POST /api/ask` checks the origin and homepage session, then calls Convex
-`POST /api/homepage/ask` with the provisioning signature and the session's user
-ID. The request body can never name a user, routine or token.
+`POST /api/ask` and `POST /api/ask/status` check the origin and homepage
+session, then call Convex `/api/homepage/ask` and `/api/homepage/ask-status`
+with the provisioning signature and the session's user ID. The request body
+can never name a user, routine or token, and status is returned only for asks
+that user owns.
 
 ## Authentication
 

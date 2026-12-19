@@ -589,6 +589,9 @@ export default defineSchema({
     ),
     sessionUrl: v.optional(v.string()),
     error: v.optional(v.string()),
+    // Sent back by the routine through the MCP answer tool.
+    answer: v.optional(v.string()),
+    answeredAt: v.optional(v.number()),
     createdAt: v.number(),
   })
     .index("by_user_created", ["userId", "createdAt"])

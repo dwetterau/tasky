@@ -15,6 +15,7 @@ import {
 import type { Id } from "./_generated/dataModel";
 import {
   askClaudeToolDescriptors,
+  handleAnswerAskClaudeTool,
   handleConfirmAskClaudeTool,
   jsonResponse,
   mcpError,
@@ -1007,6 +1008,13 @@ const mcpServerHandler = httpAction(async (ctx, req) => {
               rpcId,
               sessionUserId,
               parsedScopes,
+              params.arguments
+            ),
+          answerAskClaude: () =>
+            handleAnswerAskClaudeTool(
+              (args) => ctx.runMutation(internal.askClaude.answerFromMcp, args),
+              rpcId,
+              sessionUserId,
               params.arguments
             ),
           confirmAskClaude: () =>

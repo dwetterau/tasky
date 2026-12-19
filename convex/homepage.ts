@@ -27,6 +27,7 @@ import {
   verifyHomepageRequest,
 } from "./lib/homepageTransport";
 import {
+  askStatuses,
   beginAsk,
   outcomeOfExisting,
   type AskOutcome,
@@ -421,6 +422,15 @@ export const beginHomepageAsk = internalMutation({
   },
 });
 
+export const homepageAskStatus = internalQuery({
+  args: { userId: v.string(), askIds: v.array(v.string()) },
+  handler: async (ctx, args) => {
+    const row = await enrolledHomepageUser(ctx, args.userId);
+    if (!row?.enabled) throw new Error("Not enrolled");
+    return await askStatuses(ctx, args.userId, args.askIds);
+  },
+});
+
 export const priceSyncOwned = internalQuery({
   args: { userId: v.string(), startedAt: v.number() },
   returns: v.boolean(),
@@ -557,6 +567,16 @@ export async function handleHomepageService(
             ? outcomeOfExisting(begun)
             : begun;
       return new Response(JSON.stringify(outcome), { headers });
+    }
+    if (path === "/api/homepage/ask-status") {
+      const askIds = Array.isArray(input.askIds)
+        ? input.askIds.filter((id: unknown) => typeof id === "string")
+        : [];
+      const result = await ctx.runQuery(internal.homepage.homepageAskStatus, {
+        userId,
+        askIds,
+      });
+      return new Response(JSON.stringify(result), { headers });
     }
     return new Response("{}", { status: 404, headers });
   } catch {

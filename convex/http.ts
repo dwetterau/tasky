@@ -29,6 +29,7 @@ authComponent.registerRoutes(http, createAuth, { cors: true });
 http.route({ path: "/api/homepage/enroll", method: "POST", handler: homepageService });
 http.route({ path: "/api/homepage/sync-prices", method: "POST", handler: homepageService });
 http.route({ path: "/api/homepage/ask", method: "POST", handler: homepageService });
+http.route({ path: "/api/homepage/ask-status", method: "POST", handler: homepageService });
 http.route({ pathPrefix: INBOUND_PATH_PREFIX, method: "GET", handler: inboundHandler });
 http.route({ pathPrefix: INBOUND_PATH_PREFIX, method: "POST", handler: inboundHandler });
 http.route({

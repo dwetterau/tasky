@@ -61,7 +61,46 @@ export const askClaudeToolDescriptors: McpToolDescriptor[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: "answerAskClaude",
+    description:
+      "Send the answer to a Tasky \"Ask Claude\" request back to the user. Call it once with the final answer, using the askId from the request. Write plain text without Markdown, at most 8,000 characters.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        askId: { type: "string", description: "The Ask ID from the request." },
+        answer: { type: "string", description: "The answer, as plain text." },
+      },
+      required: ["askId", "answer"],
+      additionalProperties: false,
+    },
+  },
 ];
+
+export async function handleAnswerAskClaudeTool(
+  save: (args: { userId: string; askId: string; answer: string }) => Promise<{ saved: boolean }>,
+  rpcId: unknown,
+  sessionUserId: string,
+  rawArgs: unknown,
+): Promise<Response> {
+  const { askId, answer } = (rawArgs ?? {}) as { askId?: unknown; answer?: unknown };
+  if (typeof askId !== "string" || !askId.trim() || askId.length > 100) {
+    return mcpError(rpcId, -32602, "askId must be a non-empty string");
+  }
+  if (typeof answer !== "string" || !answer.trim()) {
+    return mcpError(rpcId, -32602, "answer must be a non-empty string");
+  }
+  if (answer.length > 8000) {
+    return mcpError(rpcId, -32602, "answer is limited to 8,000 characters; shorten it");
+  }
+  const result = await save({ userId: sessionUserId, askId, answer });
+  return mcpToolResult(rpcId, {
+    ...result,
+    message: result.saved
+      ? "Answer delivered to Tasky."
+      : "No Ask Claude request with that ID belongs to this account.",
+  });
+}
 
 export async function handleConfirmAskClaudeTool(
   confirm: (args: { userId: string; code: string }) => Promise<{ verified: boolean }>,

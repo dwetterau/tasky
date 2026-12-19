@@ -252,8 +252,9 @@ describe("private delivery", () => {
   it("keeps Ask Claude out of page loads until the button is used", async () => {
     const { feed } = fixtureEdition();
     const html = renderEdition(feed, env.TASKY_ORIGIN);
+    // The tooltip starts hidden and appears only under highlighted text.
     expect(html).toContain(
-      `data-ask="/assets/ask.js?v=${askScriptVersion}" data-ask-setup="${env.TASKY_ORIGIN}/settings#ask-claude"`,
+      `hidden data-ask="/assets/ask.js?v=${askScriptVersion}" data-ask-setup="${env.TASKY_ORIGIN}/settings#ask-claude"`,
     );
     // The page references the dialog script only as data, never as a load.
     expect(html.match(/<script/g)).toHaveLength(1);
@@ -274,7 +275,7 @@ describe("private delivery", () => {
       "public, max-age=31536000, immutable",
     );
     const script = await response.text();
-    expect(script).toContain('fetch("/api/ask"');
+    expect(script).toContain('post("/api/ask"');
     expect(() => new Function(script)).not.toThrow();
   });
   it("sends a question to Convex as the signed-in user only", async () => {
@@ -328,6 +329,44 @@ describe("private delivery", () => {
       (await ask({ question: "x".repeat(ASK_LIMITS.question + 1) })).status,
     ).toBe(400);
     expect((await ask({ question: "Hello?" }, null)).status).toBe(401);
+    expect(seen).toHaveLength(1);
+  });
+  it("checks answers as the signed-in user and only for well-formed IDs", async () => {
+    const token = await issueSession(env, "user-a", await sid());
+    const seen: { url: string; body: string }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      seen.push({ url: String(input), body: String(init?.body) });
+      return Response.json({
+        asks: [{ id: "abcd1234efgh", status: "started", answer: "Two." }],
+      });
+    });
+    const status = (body: unknown, cookieToken: string | null = token) =>
+      worker.fetch(
+        new Request(`${env.HOME_ORIGIN}/api/ask/status`, {
+          method: "POST",
+          headers: {
+            origin: env.HOME_ORIGIN,
+            "content-type": "application/json",
+            ...(cookieToken ? { cookie: `${SESSION_COOKIE}=${cookieToken}` } : {}),
+          },
+          body: JSON.stringify(body),
+        }),
+        env,
+      );
+    const response = await status({
+      userId: "user-b",
+      ids: ["abcd1234efgh", "../etc", 7, "abcd1234efgh"],
+    });
+    expect(await response.json()).toEqual({
+      asks: [{ id: "abcd1234efgh", status: "started", answer: "Two." }],
+    });
+    expect(seen[0].url).toBe(`${env.TASKY_ISSUER}/api/homepage/ask-status`);
+    expect(JSON.parse(seen[0].body)).toEqual({
+      userId: "user-a",
+      askIds: ["abcd1234efgh", "abcd1234efgh"],
+    });
+    expect(await (await status({ ids: ["bad id"] })).json()).toEqual({ asks: [] });
+    expect((await status({ ids: ["abcd1234efgh"] }, null)).status).toBe(401);
     expect(seen).toHaveLength(1);
   });
 });
@@ -392,6 +431,7 @@ describe("local credentials", () => {
       "/auth/renew",
       "/api/sync-prices",
       "/api/ask",
+      "/api/ask/status",
     ]) {
       for (const origin of ["https://evil.test", "null"]) {
         const response = await worker.fetch(

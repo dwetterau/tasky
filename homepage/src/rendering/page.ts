@@ -40,14 +40,14 @@ summary:focus-visible {
   outline-offset: 4px;
 }
 .ask-launch {
-  position: fixed;
-  right: 18px;
-  bottom: 18px;
-  padding: 8px 14px;
-  border: 1px solid var(--ink);
-  border-radius: 999px;
-  background: var(--paper);
+  position: absolute;
+  z-index: 5;
+  padding: 5px 11px;
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--paper);
   font-size: 13px;
+  box-shadow: 0 2px 8px rgba(36, 40, 32, 0.25);
   user-select: none;
   -webkit-user-select: none;
 }
@@ -1189,7 +1189,7 @@ export function shell(
           <!--FRESHNESS-->${content}
         </div>
         ${options.askSetupUrl
-          ? `<button class="ask-launch" type="button" data-ask="/assets/ask.js?v=${askScriptVersion}" data-ask-setup="${e(options.askSetupUrl)}">Ask Claude</button>`
+          ? `<button class="ask-launch" type="button" hidden data-ask="/assets/ask.js?v=${askScriptVersion}" data-ask-setup="${e(options.askSetupUrl)}">Ask Claude</button>`
           : ""}
       </body>
     </html>`;
@@ -1865,23 +1865,69 @@ export const browserScript = `
       );
     } catch {}
   });
-  // Ask Claude: only the selection is read here. The dialog is a separate
-  // script fetched on the first click, so page loads carry none of it.
+  // Ask Claude: a tooltip under highlighted text. Only the selection is
+  // handled here; the chat is a separate script fetched on the first click, so
+  // page loads carry none of it.
+  const askButton = document.querySelector("[data-ask]");
   const readAskContext = () => {
     const selection = getSelection();
-    const text = selection ? selection.toString().trim() : "";
-    const node = text ? selection.anchorNode : null;
-    const element = node instanceof Element ? node : node?.parentElement;
+    const range =
+      selection && selection.rangeCount && !selection.isCollapsed
+        ? selection.getRangeAt(0)
+        : null;
+    const text = range ? selection.toString().trim() : "";
+    const node = range?.commonAncestorContainer;
+    if (!text || !document.querySelector(".paper")?.contains(node)) return null;
+    const anchor = selection.anchorNode;
+    const element = anchor instanceof Element ? anchor : anchor?.parentElement;
     return {
       text,
       label: element?.closest(".module")?.getAttribute("aria-label") || "",
+      box: range.getBoundingClientRect(),
     };
   };
+  // Held from pointerdown to click, because pressing can clear the selection.
   let askContext = null;
+  let askPointerDown = false;
+  let askTimer = 0;
+  const placeAsk = () => {
+    if (!(askButton instanceof HTMLElement) || askContext || askPointerDown)
+      return;
+    const context = readAskContext();
+    askButton.hidden = !context;
+    if (!context) return;
+    askButton.style.top = context.box.bottom + scrollY + 8 + "px";
+    askButton.style.left =
+      Math.max(
+        8,
+        Math.min(
+          context.box.left,
+          document.documentElement.clientWidth - askButton.offsetWidth - 8,
+        ),
+      ) +
+      scrollX +
+      "px";
+  };
+  const scheduleAsk = () => {
+    clearTimeout(askTimer);
+    askTimer = setTimeout(placeAsk, 200);
+  };
+  document.addEventListener("selectionchange", scheduleAsk);
+  for (const type of ["pointerup", "pointercancel"])
+    document.addEventListener(type, () => {
+      askPointerDown = false;
+      scheduleAsk();
+    });
   document.addEventListener("pointerdown", (event) => {
-    // Pressing the button can clear the selection, so read it first.
+    const onButton =
+      event.target instanceof Element && event.target.closest("[data-ask]");
+    askContext = onButton ? readAskContext() : null;
+    askPointerDown = !onButton;
+  });
+  document.addEventListener("mousedown", (event) => {
+    // Keeps the highlight while the tooltip is pressed.
     if (event.target instanceof Element && event.target.closest("[data-ask]"))
-      askContext = readAskContext();
+      event.preventDefault();
   });
   document.addEventListener("click", (event) => {
     const button =
@@ -1889,6 +1935,8 @@ export const browserScript = `
     if (!(button instanceof HTMLElement)) return;
     const context = askContext || readAskContext();
     askContext = null;
+    button.hidden = true;
+    if (!context) return;
     if (window.taskyAsk) {
       window.taskyAsk(context, button);
       return;

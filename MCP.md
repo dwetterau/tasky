@@ -638,8 +638,10 @@ If adding a non-tool endpoint:
 - Favor backward-compatible schema evolution (new optional args over breaking changes).
 - Add tests before broadening scope semantics.
 
-## Ask Claude connector check
+## Ask Claude
 
 `confirmAskClaude({ code })` confirms a connector check started from Settings →
-Ask Claude. It needs no scope and only confirms a code issued to the calling
-session's own user. See `docs/ask-claude.md`.
+Ask Claude. `answerAskClaude({ askId, answer })` sends the plain-text answer
+(at most 8,000 characters) to an Ask Claude request back to the user. Neither
+needs a scope: each acts only on the calling session's own user. See
+`docs/ask-claude.md`.

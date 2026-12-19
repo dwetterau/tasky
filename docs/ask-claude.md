@@ -24,10 +24,14 @@ Convex POST /api/homepage/ask ──▶ claudeAsks row ──▶ routine fire AP
   per user per hour (the routine API allows 30 fires per routine per hour).
 - A fire has no idempotency key. The homepage sends a retry key per question so
   a repeated request returns the first result instead of a second session.
-- Tasky stores the question, the selected context and the session link for 90
-  days. It does not read the session: the routine API has no way to fetch a
-  session's output or send it a message, so answers and follow-ups happen on
+- Tasky cannot read a session: the routine API has no way to fetch a session's
+  output or send it a message. Instead the routine sends its answer back with
+  the MCP tool `answerAskClaude({ askId, answer })`, which only accepts an
+  answer for an ask owned by the calling session's user. The homepage chat and
+  Settings show that answer; longer follow-ups happen in the session on
   claude.ai.
+- Tasky stores the question, the selected context, the answer and the session
+  link for 90 days.
 - Only `https://claude.ai/` session links are stored or shown.
 
 ## Setup

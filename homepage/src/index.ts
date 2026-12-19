@@ -367,6 +367,34 @@ export async function handleRequest(
       return json({ ok: true, started: result.started });
     return redirect("/");
   }
+  if (request.method === "POST" && url.pathname === "/api/ask/status") {
+    csrf(request, env);
+    const session = await verifySession(
+      env,
+      readCookie(request, SESSION_COOKIE),
+    );
+    if (!session) return json({ error: "Sign in required" }, 401);
+    const ids = (JSON.parse(await limitedBody(request, 1024)) as { ids?: unknown })
+      ?.ids;
+    const askIds = (Array.isArray(ids) ? ids : [])
+      .filter(
+        (id): id is string => typeof id === "string" && /^[a-z0-9]{8,64}$/.test(id),
+      )
+      .slice(0, 5);
+    if (askIds.length === 0) return json({ asks: [] });
+    // Convex returns only the asks this session's user owns.
+    try {
+      return json(
+        await taskyService<{ asks: unknown[] }>(
+          env,
+          "/api/homepage/ask-status",
+          { userId: session.userId, askIds },
+        ),
+      );
+    } catch {
+      return json({ asks: [] }, 502);
+    }
+  }
   if (request.method === "POST" && url.pathname === "/api/ask") {
     csrf(request, env);
     const session = await verifySession(
