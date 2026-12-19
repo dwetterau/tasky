@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { useQuery } from "convex/react";
+import { ConvexError } from "convex/values";
 import { api } from "../../../convex/_generated/api";
 import { Id } from "../../../convex/_generated/dataModel";
 import { Navigation } from "../../components/Navigation";
@@ -137,10 +138,15 @@ function SettingsContent() {
       setPortfolioViewId("");
       setPortfolioStartDate("");
     } catch (createError) {
+      // Validation failures arrive as ConvexError, whose message survives in
+      // production; other errors are redacted to "Server Error" there.
       setPortfolioError(
-        createError instanceof Error
-          ? createError.message
-          : "Failed to create portfolio",
+        createError instanceof ConvexError &&
+          typeof createError.data === "string"
+          ? createError.data
+          : createError instanceof Error
+            ? createError.message
+            : "Failed to create portfolio",
       );
     }
   };

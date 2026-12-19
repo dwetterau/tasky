@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import {
   internalQuery,
   mutation,
@@ -8,7 +8,7 @@ import {
 import { getAuthUserId } from "./auth";
 import type { Doc } from "./_generated/dataModel";
 
-const MAX_PORTFOLIOS_PER_USER = 5;
+const MAX_PORTFOLIOS_PER_USER = 8;
 
 const portfolioValidator = v.object({
   _id: v.id("portfolios"),
@@ -39,19 +39,19 @@ function normalizeConfiguration(args: {
   const name = args.name.trim();
   const airtableViewId = args.airtableViewId.trim();
   const startDate = args.startDate.trim();
-  if (!name) throw new Error("Portfolio name is required");
+  if (!name) throw new ConvexError("Portfolio name is required");
   if (name.length > 80) {
-    throw new Error("Portfolio name must be 80 characters or fewer");
+    throw new ConvexError("Portfolio name must be 80 characters or fewer");
   }
-  if (!airtableViewId) throw new Error("Airtable view ID is required");
+  if (!airtableViewId) throw new ConvexError("Airtable view ID is required");
   if (
     airtableViewId.length > 128 ||
     !/^viw[a-zA-Z0-9]+$/.test(airtableViewId)
   ) {
-    throw new Error("A valid Airtable view ID is required");
+    throw new ConvexError("A valid Airtable view ID is required");
   }
   if (!isValidIsoDate(startDate)) {
-    throw new Error("Portfolio start date must be in YYYY-MM-DD format");
+    throw new ConvexError("Portfolio start date must be in YYYY-MM-DD format");
   }
   return { name, airtableViewId, startDate };
 }
@@ -146,12 +146,12 @@ export const create = mutation({
       )
       .unique();
     if (existingView) {
-      throw new Error("That Airtable view is already configured");
+      throw new ConvexError("That Airtable view is already configured");
     }
 
     const portfolios = await listForUser(ctx, userId);
     if (portfolios.length >= MAX_PORTFOLIOS_PER_USER) {
-      throw new Error(
+      throw new ConvexError(
         `A maximum of ${MAX_PORTFOLIOS_PER_USER} portfolios is supported`,
       );
     }
@@ -195,7 +195,7 @@ export const update = mutation({
       )
       .unique();
     if (existingView && existingView._id !== args.id) {
-      throw new Error("That Airtable view is already configured");
+      throw new ConvexError("That Airtable view is already configured");
     }
     await ctx.db.patch("portfolios", args.id, {
       ...input,
