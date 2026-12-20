@@ -20,6 +20,9 @@ This document explains how Tasky's MCP server is wired today and why key design 
   - capability scopes: `tasks:read`, `tasks:write`, `signals:read`, `signals:write`, `widgets:read`, `widgets:write`, `portfolio:read`
 - `defaultScope` is currently `openid offline_access tasks:read`.
 - Dynamic client registration is enabled (`allowDynamicClientRegistration: true`).
+- Registered clients that no consent or token refers to are deleted by a weekly
+  cron (`mcpAuth.pruneClients`) once they are a day old. Such a client must
+  register again before it can authorize.
 
 Why this design:
 
