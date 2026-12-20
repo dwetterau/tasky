@@ -19,6 +19,12 @@ crons.hourly(
   internal.mcpAuth.cleanup,
   {},
 );
+crons.weekly(
+  "prune unused MCP clients",
+  { dayOfWeek: "sunday", hourUTC: 22, minuteUTC: 40 },
+  internal.mcpAuth.pruneClients,
+  {},
+);
 crons.daily(
   "sync journals",
   { hourUTC: 9, minuteUTC: 15 },
