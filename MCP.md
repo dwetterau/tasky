@@ -93,11 +93,12 @@ Why this design:
 
 `listForMcp` is an internal query used by `readTasks`.
 
-- Inputs: `userId`, optional `statuses`, optional `includeClosed`, optional `tagRootId`, optional `searchQuery`, optional `filterTag`.
+- Inputs: `userId`, optional `statuses`, optional `includeClosed`, optional `tagRootId`, optional `searchQuery`, optional `filterTag`, optional `excludeTags`.
 - Default behavior returns only open statuses unless `includeClosed` or explicit statuses are supplied.
 - Optional `searchQuery` uses Convex full-text search (`search_content`) on task content.
 - Optional `tagRootId` constrains results to a tag subtree via `childrenRecursive`.
 - Optional `filterTag` resolves the closest matching user tag (trimmed/lowercased matching) and constrains results to that tag subtree.
+- Optional `excludeTags` removes tasks tagged with any of the named tags or their descendants, after all other filters.
 - Results are sorted by the task `orderKey` fractional index. Legacy tasks without
   a key fall back to newest-first until the backfill migration runs.
 - Returns task fields plus attachment details:
@@ -164,6 +165,10 @@ Input:
 - `searchQuery?: string`
 - `filterTag?: string`
   - Matching behavior: both query and tag names are trimmed/lowercased; closest match is selected by priority (exact > prefix > contains variants), then tie-broken by name-length difference.
+- `excludeTags?: string[]`
+  - Leaves out tasks that have any of these tags or a tag nested under them. Untagged tasks are kept.
+  - Names must match an existing tag exactly after trimming and lowercasing; an unknown name returns an error rather than being ignored.
+  - Combines with `filterTag`, `searchQuery`, and `statuses`.
 
 Output:
 
