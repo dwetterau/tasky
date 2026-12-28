@@ -24,15 +24,20 @@ import {
   tone,
 } from "@/lib/theme";
 import { automaticKeyboardInsets } from "@/lib/headerItems";
+import {
+  decodeHistory,
+  type HistoryPoint,
+} from "tasky-convex/lib/compactHistory";
 import { PortfolioHistoryChart } from "@/components/PortfolioHistoryChart";
 import { PortfolioMap } from "@/components/PortfolioMap";
 
 type PortfolioSnapshot = FunctionReturnType<
   typeof taskyApi.portfolio.getSnapshot
 >;
-type SnapshotHistoryResult = FunctionReturnType<
-  typeof taskyApi.portfolio.getSnapshotHistory
->;
+type SnapshotHistoryResult = Omit<
+  FunctionReturnType<typeof taskyApi.portfolio.getCompactHistory>,
+  "data"
+> & { points: HistoryPoint[] };
 type PortfolioConfig = FunctionReturnType<
   typeof taskyApi.portfolios.list
 >[number];
@@ -41,7 +46,7 @@ type PortfolioSnapshotArgs = FunctionArgs<
   typeof taskyApi.portfolio.getSnapshot
 >;
 type SnapshotHistoryArgs = FunctionArgs<
-  typeof taskyApi.portfolio.getSnapshotHistory
+  typeof taskyApi.portfolio.getCompactHistory
 >;
 
 type PortfolioSelection = {
@@ -570,7 +575,7 @@ export default function PortfolioPage() {
     taskyAuth.isAuthenticated && taskyAuth.convexAuthenticated;
   const getPortfolioSnapshot = useTaskyAction(taskyApi.portfolio.getSnapshot);
   const getSnapshotHistory = useTaskyAction(
-    taskyApi.portfolio.getSnapshotHistory,
+    taskyApi.portfolio.getCompactHistory,
   );
   const syncPortfolio = useTaskyAction(taskyApi.portfolio.syncPortfolio);
   const { data: portfolios, isLoading: portfoliosLoading } = useTaskyQuery(
@@ -727,7 +732,10 @@ export default function PortfolioPage() {
 
       const request = (async () => {
         try {
-          const snapshot = await getPortfolioSnapshot(selection.snapshotArgs);
+          const snapshot = await getPortfolioSnapshot({
+            ...selection.snapshotArgs,
+            client: "ios",
+          });
           if (!snapshot) {
             throw new Error("Tasky session is unavailable.");
           }
@@ -784,10 +792,15 @@ export default function PortfolioPage() {
 
       const request = (async () => {
         try {
-          const history = await getSnapshotHistory(selection.historyArgs);
-          if (!history) {
+          const response = await getSnapshotHistory({
+            ...selection.historyArgs,
+            client: "ios",
+          });
+          if (!response) {
             throw new Error("Tasky session is unavailable.");
           }
+          const { data, ...rest } = response;
+          const history = { ...rest, points: decodeHistory(data) };
           historyCacheRef.current.set(selection.key, history);
           setHistoryCache(new Map(historyCacheRef.current));
           if (history.status !== "ok") {
@@ -835,12 +848,12 @@ export default function PortfolioPage() {
     [loadHistory, loadPortfolio],
   );
 
+  // Every portfolio's full history is by far the largest thing this page can
+  // load, so each is only loaded once it is looked at.
   useEffect(() => {
-    if (!taskyEnabled || portfolioSelections.length === 0) return;
-    void Promise.all(
-      portfolioSelections.map((selection) => loadSelection(selection)),
-    );
-  }, [loadSelection, portfolioSelections, taskyEnabled]);
+    if (!taskyEnabled || !selectedSelection) return;
+    void loadSelection(selectedSelection);
+  }, [loadSelection, selectedSelection, taskyEnabled]);
 
   const refreshPortfolio = useCallback(async () => {
     if (selectedSelection) {
@@ -861,12 +874,14 @@ export default function PortfolioPage() {
       );
       if (!selection) return;
       pendingSelectionRef.current = portfolioId;
-      await loadSelection(selection);
+      // The history chart has its own loading state; only wait for holdings.
+      void loadHistory(selection);
+      await loadPortfolio(selection);
       if (pendingSelectionRef.current === portfolioId) {
         setSelectedPortfolioId(portfolioId);
       }
     },
-    [loadSelection, portfolioSelections],
+    [loadHistory, loadPortfolio, portfolioSelections],
   );
 
   const handleSyncPortfolio = useCallback(async () => {
@@ -889,11 +904,13 @@ export default function PortfolioPage() {
         details: result.details,
       });
       if (result.success) {
-        await Promise.all(
-          portfolioSelections.map((selection) =>
-            loadSelection(selection, true),
-          ),
-        );
+        // The others reload when they are next looked at.
+        for (const { key } of portfolioSelections) {
+          if (key === selectedKey) continue;
+          portfolioCacheRef.current.delete(key);
+          historyCacheRef.current.delete(key);
+        }
+        if (selectedSelection) await loadSelection(selectedSelection, true);
       }
     } catch (syncError) {
       setSyncFeedback({
@@ -912,6 +929,8 @@ export default function PortfolioPage() {
     isLoading,
     syncPortfolio,
     portfolioSelections,
+    selectedKey,
+    selectedSelection,
     loadSelection,
   ]);
 

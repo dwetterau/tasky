@@ -9,6 +9,8 @@ import {
 } from "./lib/accountSnapshots";
 import {
   batchMonths,
+  decodeDays,
+  encodeDays,
   fromCachedDay,
   groupSnapshotsByMonth,
   mergeCachedDays,
@@ -110,8 +112,99 @@ describe("snapshot cache shaping", () => {
   });
 });
 
+describe("snapshot cache encoding", () => {
+  it("restores days exactly, with market values on the newest two", () => {
+    const day = (date: string, quantity: number, value: number) =>
+      toCachedDay({
+        ...createAccountSnapshotPayload({
+          accountRecordId: "a1",
+          accountName: date < "2026-04-03" ? "Old name" : "New name",
+          date,
+          capturedAt: 5,
+          positions: [
+            {
+              positionRecordId: "p1",
+              ticker: "AAA",
+              name: "Alpha",
+              quantity,
+              costBasis: 500.25,
+              value,
+              marketDate: date,
+              previousMarketDate: "2026-03-31",
+              previousValue: value - 1.5,
+            },
+            // The same holding twice on one day.
+            {
+              positionRecordId: "p2",
+              ticker: "AAA",
+              name: "Alpha",
+              quantity: 3,
+              costBasis: 1,
+              value: 30,
+            },
+            {
+              positionRecordId: "p3",
+              ticker: "",
+              name: "Cash",
+              quantity: 0,
+              costBasis: 20,
+              value: 20,
+            },
+          ],
+        }),
+        ...(date === "2026-04-01" ? { source: "statement" as const } : {}),
+      });
+    const days = [
+      day("2026-04-01", 10, 100),
+      day("2026-04-02", 10, 101.5),
+      day("2026-04-03", 12.3456789, 120),
+      day("2026-04-04", 12.3456789, 121),
+    ];
+    const withoutMarket = days.map((entry, index) =>
+      index >= 2
+        ? entry
+        : {
+            ...entry,
+            positions: entry.positions.map(
+              ({ ticker, name, quantity, value, costBasis }) => ({
+                ticker,
+                name,
+                quantity,
+                value,
+                costBasis,
+              }),
+            ),
+          },
+    );
+    const encoded = encodeDays(days);
+    expect(decodeDays(encoded)).toEqual(withoutMarket);
+    // Re-encoding what was read back is stable, so unchanged months are
+    // recognised and not rewritten.
+    expect(encodeDays(decodeDays(encoded))).toBe(encoded);
+  });
+
+  it("drops only floating-point noise from amounts", () => {
+    const noisy = toCachedDay(snapshot("a1", "2026-04-01", 0.1 + 0.2));
+    expect(decodeDays(encodeDays([noisy]))[0]!.positions[0]!.value).toBe(0.3);
+  });
+});
+
 describe("snapshot cache storage", () => {
   const userId = "user-1";
+  const read = async (
+    t: ReturnType<typeof convexTest>,
+    fromMonth: string,
+    user = userId,
+  ) =>
+    (
+      await t.query(internal.portfolioSnapshotCache.readMonths, {
+        userId: user,
+        accountRecordIds: ["a1"],
+        fromMonth,
+      })
+    ).flatMap(({ data }) =>
+      decodeDays(data).map((day) => [day.date, day.totalValue]),
+    );
 
   it("stores months, merges later writes and reads from a month onward", async () => {
     const t = convexTest(schema, modules);
@@ -130,63 +223,76 @@ describe("snapshot cache storage", () => {
         snapshot("a1", "2026-04-02", 120),
       ]),
     });
-
-    const fromApril = await t.query(
-      internal.portfolioSnapshotCache.readAccountDays,
-      { userId, accountRecordId: "a1", fromMonth: "2026-04" },
-    );
-    expect(fromApril.map((day) => [day.date, day.totalValue])).toEqual([
+    expect(await read(t, "2026-04")).toEqual([
       ["2026-04-01", 115],
       ["2026-04-02", 120],
     ]);
-    const everything = await t.query(
-      internal.portfolioSnapshotCache.readAccountDays,
-      { userId, accountRecordId: "a1", fromMonth: "0000-00" },
-    );
-    expect(everything.map((day) => day.date)).toEqual([
-      "2026-03-31",
-      "2026-04-01",
-      "2026-04-02",
+    expect(await read(t, "0000-00")).toEqual([
+      ["2026-03-31", 100],
+      ["2026-04-01", 115],
+      ["2026-04-02", 120],
     ]);
     // Another user's cache is separate.
-    expect(
-      await t.query(internal.portfolioSnapshotCache.readAccountDays, {
-        userId: "user-2",
-        accountRecordId: "a1",
-        fromMonth: "0000-00",
-      }),
-    ).toEqual([]);
-  });
+    expect(await read(t, "0000-00", "user-2")).toEqual([]);
 
-  it("tracks freshness and clears completely", async () => {
-    const t = convexTest(schema, modules);
-    const state = { baseId: "base-1", cachedThrough: "2026-04-02", checkedAt: 99 };
-    await t.mutation(internal.portfolioSnapshotCache.setState, { userId, state });
-    expect(
-      await t.query(internal.portfolioSnapshotCache.getState, { userId }),
-    ).toEqual(state);
-
-    await t.mutation(internal.portfolioSnapshotCache.markStale, { userId });
-    expect(
-      await t.query(internal.portfolioSnapshotCache.getState, { userId }),
-    ).toEqual({ ...state, checkedAt: 0 });
-
-    await t.mutation(internal.portfolioSnapshotCache.upsertMonths, {
-      userId,
-      months: groupSnapshotsByMonth([snapshot("a1", "2026-04-01", 110)]),
-    });
     expect(
       await t.mutation(internal.portfolioSnapshotCache.clearBatch, { userId }),
     ).toBe(false);
-    expect(
-      await t.query(internal.portfolioSnapshotCache.getState, { userId }),
-    ).toBeNull();
-    expect(
-      await t.query(internal.portfolioSnapshotCache.readAccountDays, {
+    expect(await read(t, "0000-00")).toEqual([]);
+  });
+
+  const setState = (
+    t: ReturnType<typeof convexTest>,
+    state: { cachedThrough: string; checkedAt: number; format?: number },
+  ) =>
+    t.run(async (ctx) => {
+      await ctx.db.insert("portfolioSnapshotCacheStates", {
         userId,
-        accountRecordId: "a1",
-        fromMonth: "0000-00",
-      }),
-    ).toEqual([]);
+        baseId: "base-1",
+        format: 2,
+        ...state,
+      });
+    });
+
+  it("lets one reader refresh a stale cache while others use it", async () => {
+    const t = convexTest(schema, modules);
+    await setState(t, { cachedThrough: "2026-04-02", checkedAt: 10 });
+    const claim = () =>
+      t.mutation(internal.portfolioSnapshotCache.claim, {
+        userId,
+        baseId: "base-1",
+        staleBefore: 1_000,
+      });
+    expect(await claim()).toEqual({
+      status: "refresh",
+      cachedThrough: "2026-04-02",
+    });
+    expect(await claim()).toEqual({ status: "ready" });
+    await t.mutation(internal.portfolioSnapshotCache.markStale, { userId });
+    expect((await claim()).status).toBe("refresh");
+  });
+
+  it("takes synced snapshots, and refetches when days were missed", async () => {
+    const t = convexTest(schema, modules);
+    await setState(t, { cachedThrough: "2026-04-02", checkedAt: 10 });
+    const sync = (date: string, contiguousFrom: string) =>
+      t.mutation(internal.portfolioSnapshotCache.recordSynced, {
+        userId,
+        baseId: "base-1",
+        date,
+        contiguousFrom,
+        months: groupSnapshotsByMonth([snapshot("a1", date, 130)]),
+      });
+    const state = () =>
+      t.run(async (ctx) => {
+        const row = await ctx.db.query("portfolioSnapshotCacheStates").first();
+        return [row!.cachedThrough, row!.checkedAt];
+      });
+    await sync("2026-04-03", "2026-03-31");
+    expect(await state()).toEqual(["2026-04-03", 10]);
+    expect(await read(t, "2026-04")).toEqual([["2026-04-03", 130]]);
+
+    await sync("2026-04-20", "2026-04-17");
+    expect(await state()).toEqual(["2026-04-03", 0]);
   });
 });

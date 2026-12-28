@@ -3,10 +3,18 @@
 import { useAction } from "convex/react";
 import { useEffect, useState } from "react";
 import { api } from "../../convex/_generated/api";
-import { isSessionLive, type LiveSession } from "./portfolioLive";
+import {
+  isSessionLive,
+  mergeIntradayTip,
+  type LiveSession,
+} from "./portfolioLive";
 
 const LIVE_POLL_MS = 5_000;
 const IDLE_POLL_MS = 120_000;
+// Today's path is made of 5-minute bars, and sending all of them every 5
+// seconds was most of this page's traffic. Polls in between carry only the
+// latest prices.
+const PATH_REFRESH_MS = 5 * 60_000;
 
 /**
  * Polls live prices while `enabled`: quickly during the session, slowly when
@@ -30,21 +38,41 @@ export function useLivePortfolio(
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let inFlight = false;
+    let path: LiveSession | null = null;
+    let pathLoadedAt = 0;
 
     const poll = async () => {
       if (cancelled || inFlight || document.hidden) return;
       inFlight = true;
       let delay = IDLE_POLL_MS;
       try {
+        const latestOnly =
+          pricesOnly ||
+          (path !== null && Date.now() - pathLoadedAt < PATH_REFRESH_MS);
         const result = await getIntraday({
           tickers: key.split(","),
-          ...(pricesOnly ? { pricesOnly: true } : {}),
+          ...(latestOnly ? { pricesOnly: true } : {}),
         });
         if (cancelled) return;
         // A failed poll keeps the last good prices on screen.
         if (result.session) {
-          setResult({ pricesOnly, session: result.session });
           if (isSessionLive(result.session)) delay = LIVE_POLL_MS;
+          if (pricesOnly) {
+            setResult({ pricesOnly, session: result.session });
+          } else if (!latestOnly) {
+            path = result.session;
+            pathLoadedAt = Date.now();
+            setResult({ pricesOnly, session: path });
+          } else {
+            const session = mergeIntradayTip(path!, result.session);
+            if (session) {
+              setResult({ pricesOnly, session });
+            } else {
+              // A new trading day has begun.
+              path = null;
+              delay = 0;
+            }
+          }
         }
       } catch {
         // Retried on the next tick.

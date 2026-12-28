@@ -990,7 +990,7 @@ function PortfolioCard() {
     void Promise.resolve().then(() => {
       if (active) setError(null);
     });
-    void getPortfolioSnapshot({ includePriceStatus: true })
+    void getPortfolioSnapshot({ includePriceStatus: true, client: "ios" })
       .then((snapshot) => {
         if (!active) return;
         setPortfolio(snapshot);
