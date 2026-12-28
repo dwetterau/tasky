@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   attributeChanges,
+  attributeSinceBaseline,
   type AttributionPoint,
 } from "./lib/portfolioAttribution";
 
@@ -105,5 +106,44 @@ describe("portfolio attribution", () => {
       priceEffect: 20,
       quantityEffect: 10,
     });
+  });
+});
+
+describe("change since a baseline", () => {
+  const points = [
+    point("2026-02-27", { AAA: [500, 5000] }), // before the baseline
+    point("2026-03-02", { AAA: [100, 1000], BBB: [10, 200] }),
+    point("2026-03-03", { AAA: [100, 900], BBB: [10, 200] }),
+    point("2026-03-04", { AAA: [60, 540] }),
+  ];
+
+  it("counts shares sold, including a position sold entirely", () => {
+    const { total, holdings } = attributeSinceBaseline(points, "2026-03-02", [
+      { ticker: "aaa", quantity: 60, value: 540 },
+    ]);
+    // Today's 60 shares times the $1 drop would claim only -$60.
+    expect(total).toEqual({
+      startValue: 1200,
+      endValue: 540,
+      priceEffect: -100,
+      quantityEffect: -560,
+    });
+    expect(holdings.map((holding) => holding.key)).toEqual(["AAA", "BBB"]);
+  });
+
+  it("ends at what is held now when that is newer than the snapshots", () => {
+    const { total } = attributeSinceBaseline(points, "2026-03-02", [
+      { ticker: "AAA", quantity: 50, value: 500 },
+    ]);
+    expect(total.endValue).toBe(500);
+    expect(total.priceEffect).toBeCloseTo(-40);
+    expect(total.quantityEffect).toBeCloseTo(-660);
+  });
+
+  it("reports no share change when nothing was traded", () => {
+    const { total } = attributeSinceBaseline(points, "2026-03-04", [
+      { ticker: "AAA", quantity: 60, value: 600 },
+    ]);
+    expect(total).toMatchObject({ priceEffect: 60, quantityEffect: 0 });
   });
 });

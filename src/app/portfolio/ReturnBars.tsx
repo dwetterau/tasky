@@ -8,7 +8,7 @@ export type ChartDatum = {
   ticker: string;
   value: number;
   returnPercent: number | null;
-  returnAmount: number | null;
+  valueChange: number | null;
   fill: string;
   title: string;
 };

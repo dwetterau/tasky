@@ -6,6 +6,10 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { ResponsiveContainer, Treemap } from "recharts";
 import type { TreemapNode } from "recharts/types/chart/Treemap";
 import { api } from "../../../convex/_generated/api";
+import {
+  attributeSinceBaseline,
+  holdingKey,
+} from "../../../convex/lib/portfolioAttribution";
 import { Navigation } from "@/components/Navigation";
 import { SignIn } from "@/components/SignIn";
 import { proxyFor } from "@/lib/fundProxies";
@@ -24,7 +28,7 @@ import { usePriceWindow } from "@/lib/usePriceWindow";
 import { useAuthSession } from "@/lib/useAuthSession";
 import { ReturnBars, type ChartDatum } from "./ReturnBars";
 import { IntradayChart } from "./IntradayChart";
-import { ValueOverTime } from "./ValueOverTime";
+import { formatEffect, ValueOverTime } from "./ValueOverTime";
 
 type Portfolio = FunctionReturnType<typeof api.portfolios.list>[number];
 type Snapshot = FunctionReturnType<typeof api.portfolio.getSnapshot>;
@@ -89,7 +93,11 @@ function formatSnapshotDateTime(value: number): string {
 function formatCompactSignedCurrency(value: number): string {
   const absoluteValue = Math.abs(value);
   const maximumFractionDigits =
-    absoluteValue < 10 ? 2 : absoluteValue < 100 ? 1 : 0;
+    absoluteValue >= 1_000_000 || absoluteValue < 10
+      ? 2
+      : absoluteValue < 100
+        ? 1
+        : 0;
   const formatted = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
@@ -123,6 +131,8 @@ function toneClass(value: number | null): string {
     : "text-red-600 dark:text-red-400";
 }
 
+type ChangeEffects = { priceEffect: number; quantityEffect: number };
+
 type HoldingDetail = {
   id: string;
   ticker: string;
@@ -130,7 +140,10 @@ type HoldingDetail = {
   value: number;
   sharePrice: number | null;
   returnPercent: number | null;
-  returnAmount: number | null;
+  /** Change in the position's value, including shares bought or sold. */
+  valueChange: number | null;
+  /** What that change came from; null on horizons without a baseline. */
+  effects: ChangeEffects | null;
   perShareChange: number | null;
   allocation: number | null;
   allocationChange: number | null;
@@ -148,10 +161,15 @@ function formatHoldingTitle(detail: HoldingDetail): string {
     `Return: ${formatPercent(detail.returnPercent)}`,
     `Value: ${withChange(
       formatCurrency(detail.value),
-      detail.returnAmount === null
+      detail.valueChange === null
         ? null
-        : formatSignedCurrency(detail.returnAmount),
+        : formatSignedCurrency(detail.valueChange),
     )}`,
+    ...(detail.effects
+      ? [
+          `Change came from: ${formatEffect(detail.effects.priceEffect)} price, ${formatEffect(detail.effects.quantityEffect)} shares`,
+        ]
+      : []),
     `Per share: ${withChange(
       formatSharePrice(detail.sharePrice),
       detail.perShareChange === null
@@ -180,9 +198,27 @@ function ValueWithChange({
     <p className="font-semibold tabular-nums">
       {value}
       {change === null ? null : (
-        <span className={`ml-1.5 text-sm font-medium ${tone}`}>({change})</span>
+        <>
+          {" "}
+          <span className={`text-sm font-medium ${tone}`}>({change})</span>
+        </>
       )}
     </p>
+  );
+}
+
+function ChangeSources({
+  effects,
+  sharesLabel = "shares",
+}: {
+  effects: ChangeEffects;
+  sharesLabel?: string;
+}) {
+  return (
+    <span className="text-xs tabular-nums text-(--muted)">
+      {formatEffect(effects.priceEffect)} price ·{" "}
+      {formatEffect(effects.quantityEffect)} {sharesLabel}
+    </span>
   );
 }
 
@@ -211,17 +247,17 @@ function PortfolioTile(node: TreemapNode) {
   const ticker = typeof node.ticker === "string" ? node.ticker : node.name;
   const returnPercent =
     typeof node.returnPercent === "number" ? node.returnPercent : null;
-  const returnAmount =
-    typeof node.returnAmount === "number" ? node.returnAmount : undefined;
+  const valueChange =
+    typeof node.valueChange === "number" ? node.valueChange : undefined;
   const fill = typeof node.fill === "string" ? node.fill : "#475569";
   const value = typeof node.value === "number" ? node.value : 0;
   const title = typeof node.title === "string" ? node.title : ticker;
   const returnLabel = formatPercent(returnPercent);
   const plainValueLabel = formatCurrency(value);
   const valueWithChangeLabel =
-    returnAmount === undefined
+    valueChange === undefined
       ? plainValueLabel
-      : `${plainValueLabel} (${formatCompactSignedCurrency(returnAmount)})`;
+      : `${plainValueLabel} (${formatCompactSignedCurrency(valueChange)})`;
   const returnFontSize = Math.min(
     12,
     Math.max(9, (node.width - 16) / (returnLabel.length * 0.58)),
@@ -624,6 +660,24 @@ function PortfolioContent() {
     );
   }, [history, horizon, snapshot?.summary.latestPriceDate]);
 
+  // How the value itself moved over the period, sales and purchases included.
+  // Returns below follow price alone, so the two differ once shares change.
+  const attribution = useMemo(
+    () =>
+      baselinePoint && history?.status === "ok" && view?.status === "ok"
+        ? attributeSinceBaseline(
+            history.points,
+            baselinePoint.date,
+            view.holdings.map((holding) => ({
+              ticker: holding.ticker,
+              quantity: holding.shares,
+              value: holding.currentValue,
+            })),
+          )
+        : null,
+    [baselinePoint, history, view],
+  );
+
   const holdingsWithReturns = useMemo(() => {
     if (view?.status !== "ok") return [];
     const baselineByTicker = new Map(
@@ -696,19 +750,30 @@ function PortfolioContent() {
   const holdingDetails = useMemo<HoldingDetail[]>(() => {
     const totalValue =
       view?.status === "ok" ? view.summary.totalCurrentValue : 0;
-    const startTotalValue =
-      totalValue -
-      holdingsWithReturns.reduce(
-        (sum, entry) => sum + (entry.returnAmount ?? 0),
-        0,
-      );
+    const attributionByKey = new Map(
+      attribution?.holdings.map((entry) => [entry.key, entry]) ?? [],
+    );
+    const hasPeriod = horizon !== "1d" && horizon !== "total";
+    const startTotalValue = attribution
+      ? attribution.total.startValue
+      : totalValue -
+        holdingsWithReturns.reduce(
+          (sum, entry) => sum + (entry.returnAmount ?? 0),
+          0,
+        );
     return holdingsWithReturns.map(
       ({ holding, returnPercent, returnAmount }) => {
         const allocation =
           totalValue > 0 ? (holding.currentValue / totalValue) * 100 : null;
+        const change = attributionByKey.get(holdingKey(holding.ticker)) ?? null;
+        const valueChange = change
+          ? change.endValue - change.startValue
+          : hasPeriod
+            ? null
+            : returnAmount;
         const startAllocation =
           startTotalValue > 0
-            ? ((holding.currentValue - (returnAmount ?? 0)) / startTotalValue) *
+            ? ((holding.currentValue - (valueChange ?? 0)) / startTotalValue) *
               100
             : null;
         return {
@@ -718,20 +783,23 @@ function PortfolioContent() {
           value: holding.currentValue,
           sharePrice: holding.currentPrice,
           returnPercent,
-          returnAmount,
+          valueChange,
+          effects: change,
           perShareChange:
             holding.ticker && holding.shares > 0 && returnAmount !== null
               ? returnAmount / holding.shares
               : null,
           allocation,
           allocationChange:
-            allocation !== null && startAllocation !== null
+            allocation !== null &&
+            startAllocation !== null &&
+            valueChange !== null
               ? allocation - startAllocation
               : null,
         };
       },
     );
-  }, [holdingsWithReturns, view]);
+  }, [attribution, holdingsWithReturns, horizon, view]);
 
   const chartData = useMemo<ChartDatum[]>(
     () =>
@@ -741,13 +809,15 @@ function PortfolioContent() {
         ticker: detail.ticker,
         value: detail.value,
         returnPercent: detail.returnPercent,
-        returnAmount: detail.returnAmount,
+        valueChange: detail.valueChange,
         fill: colorForReturn(detail.returnPercent),
         title: formatHoldingTitle(detail),
       })),
     [holdingDetails],
   );
 
+  // The header's percent follows price; its dollars follow the value shown
+  // next to them, so shares sold or bought are part of the change.
   const selectedReturn = useMemo(() => {
     if (view?.status !== "ok") {
       return { percent: null, amount: null };
@@ -780,23 +850,31 @@ function PortfolioContent() {
     );
     const amount = included.reduce((sum, entry) => sum + entry.returnAmount, 0);
     const basis = included.reduce((sum, entry) => sum + entry.returnBasis, 0);
-    return included.length > 0 && basis > 0
-      ? {
-          percent: (amount / basis) * 100,
-          amount,
-        }
-      : {
-          percent: view.summary.gainLossPercent,
-          amount: view.summary.gainLoss,
-        };
-  }, [holdingsWithReturns, horizon, view]);
+    return {
+      percent:
+        included.length > 0 && basis > 0
+          ? (amount / basis) * 100
+          : view.summary.gainLossPercent,
+      amount: attribution
+        ? attribution.total.endValue - attribution.total.startValue
+        : null,
+    };
+  }, [attribution, holdingsWithReturns, horizon, view]);
 
   // Without live prices a single day is not a trend, so the 1D horizon
   // falls back to charting the past week of snapshots.
-  const timeWindowStart =
+  const calendarWindowStart =
     horizon === "total"
       ? null
       : shiftDate(today, horizon === "1d" ? "1w" : horizon);
+  // Start the chart at the snapshot the header measures from, so both report
+  // the same change.
+  const timeWindowStart =
+    calendarWindowStart !== null &&
+    baselinePoint &&
+    baselinePoint.date < calendarWindowStart
+      ? baselinePoint.date
+      : calendarWindowStart;
   const timeWindowLabel =
     horizon === "total"
       ? "all recorded snapshots"
@@ -1132,15 +1210,30 @@ function PortfolioContent() {
             <dl className="mb-2 grid grid-cols-2 divide-(--card-border) overflow-hidden rounded-lg border border-(--card-border) bg-(--card-bg) max-lg:divide-y lg:grid-cols-4 lg:divide-x">
               <div className="px-3 py-2">
                 <dt className={STAT_LABEL}>Value</dt>
-                <dd className="text-lg font-semibold leading-tight tabular-nums">
-                  {formatCurrency((view ?? snapshot).summary.totalCurrentValue)}
-                  {selectedReturn.amount === null ? null : (
-                    <span
-                      className={`ml-1.5 text-sm font-medium ${toneClass(selectedReturn.amount)}`}
-                    >
-                      {formatSignedCurrency(selectedReturn.amount)}
-                    </span>
-                  )}
+                <dd className="flex flex-wrap items-baseline gap-x-2">
+                  <span className="text-lg font-semibold leading-tight tabular-nums">
+                    {formatCurrency(
+                      (view ?? snapshot).summary.totalCurrentValue,
+                    )}
+                    {selectedReturn.amount === null ? null : (
+                      <span
+                        className={`ml-1.5 text-sm font-medium ${toneClass(selectedReturn.amount)}`}
+                      >
+                        {formatSignedCurrency(selectedReturn.amount)}
+                      </span>
+                    )}
+                  </span>
+                  {attribution ? (
+                    <ChangeSources
+                      effects={attribution.total}
+                      // Accounts first recorded mid-period arrive as shares.
+                      sharesLabel={
+                        baselinePoint?.untracked?.length
+                          ? "shares and newly recorded accounts"
+                          : "shares"
+                      }
+                    />
+                  ) : null}
                 </dd>
               </div>
               <div className="px-3 py-2">
@@ -1381,12 +1474,15 @@ function PortfolioContent() {
                     <ValueWithChange
                       value={formatCurrency(activeEntry.value)}
                       change={
-                        activeEntry.returnAmount === null
+                        activeEntry.valueChange === null
                           ? null
-                          : formatSignedCurrency(activeEntry.returnAmount)
+                          : formatSignedCurrency(activeEntry.valueChange)
                       }
-                      tone={toneClass(activeEntry.returnAmount)}
+                      tone={toneClass(activeEntry.valueChange)}
                     />
+                    {activeEntry.effects ? (
+                      <ChangeSources effects={activeEntry.effects} />
+                    ) : null}
                   </div>
                   <div>
                     <p className="text-xs text-(--muted)">Per share</p>
