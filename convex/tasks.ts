@@ -566,6 +566,28 @@ function findClosestTagByName(tags: Doc<"tags">[], rawFilter: string): Doc<"tags
   return matched?.tag ?? null;
 }
 
+/**
+ * Resolves tag names to the IDs of every matching tag plus its descendants.
+ * Unlike filterTag, names must match exactly (ignoring case and surrounding
+ * whitespace): a fuzzy exclusion could hide unrelated tasks unnoticed.
+ */
+function resolveExcludedTagIds(tags: Doc<"tags">[], names: string[]): Set<Id<"tags">> {
+  const excludedTagIds = new Set<Id<"tags">>();
+  for (const name of names) {
+    const matches = tags.filter((tag) => normalizeTagText(tag.name) === normalizeTagText(name));
+    if (matches.length === 0) {
+      throw new Error(`Tag not found: "${name.trim()}". excludeTags needs existing tag names.`);
+    }
+    for (const tag of matches) {
+      excludedTagIds.add(tag._id);
+      for (const childId of tag.childrenRecursive ?? []) {
+        excludedTagIds.add(childId);
+      }
+    }
+  }
+  return excludedTagIds;
+}
+
 function getEventTagIds(tagIds: Id<"tags">[]): Id<"tags">[] | undefined {
   return tagIds.length > 0 ? tagIds : undefined;
 }
@@ -747,6 +769,7 @@ export const listForMcp = internalQuery({
     tagRootId: v.optional(v.id("tags")),
     searchQuery: v.optional(v.string()),
     filterTag: v.optional(v.string()),
+    excludeTags: v.optional(v.array(v.string())),
   },
   handler: async (ctx, args) => {
     const statuses =
@@ -759,6 +782,10 @@ export const listForMcp = internalQuery({
 
     const allTags = await ctx.db.query("tags").withIndex("by_user", (q) => q.eq("userId", args.userId)).collect();
     const tagNameById = new Map(allTags.map((tag) => [tag._id, tag.name]));
+
+    // Resolved before any early return so a mistyped exclusion always errors
+    // instead of silently returning tasks the caller asked to hide.
+    const excludedTagIds = resolveExcludedTagIds(allTags, args.excludeTags ?? []);
 
     const normalizedSearchQuery = args.searchQuery?.trim();
     const normalizedFilterTag = args.filterTag?.trim();
@@ -811,6 +838,9 @@ export const listForMcp = internalQuery({
         .withIndex("by_user_order", (q) => q.eq("userId", args.userId))
         .collect();
       tasks = filterStaleClosedTasks(tasks.filter((task) => statusSet.has(task.status)));
+    }
+    if (excludedTagIds.size > 0) {
+      tasks = tasks.filter((task) => !task.tagIds.some((tagId) => excludedTagIds.has(tagId)));
     }
     const sortedTasks = tasks.sort(compareTaskOrder);
 

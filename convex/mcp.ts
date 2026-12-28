@@ -334,7 +334,7 @@ function parseTaskMutationArgs(
   };
 }
 
-async function handleReadTasksTool(
+export async function handleReadTasksTool(
   executeListForMcp: (args: {
     userId: string;
     includeClosed: boolean;
@@ -342,6 +342,7 @@ async function handleReadTasksTool(
     tagRootId?: Id<"tags">;
     searchQuery?: string;
     filterTag?: string;
+    excludeTags?: string[];
   }) => Promise<unknown>,
   rpcId: unknown,
   sessionUserId: string,
@@ -361,6 +362,7 @@ async function handleReadTasksTool(
     statuses?: unknown;
     searchQuery?: unknown;
     filterTag?: unknown;
+    excludeTags?: unknown;
   };
 
   const includeClosed = args.includeClosed === true;
@@ -373,6 +375,18 @@ async function handleReadTasksTool(
     return mcpError(rpcId, -32602, "filterTag must be a string");
   }
   const filterTag = typeof args.filterTag === "string" ? args.filterTag : undefined;
+  let excludeTags: string[] | undefined;
+  if (args.excludeTags !== undefined) {
+    if (
+      !Array.isArray(args.excludeTags) ||
+      !args.excludeTags.every(
+        (tag): tag is string => typeof tag === "string" && tag.trim().length > 0
+      )
+    ) {
+      return mcpError(rpcId, -32602, "excludeTags must be an array of non-empty tag names");
+    }
+    excludeTags = args.excludeTags;
+  }
 
   try {
     const tasks = await executeListForMcp({
@@ -382,6 +396,7 @@ async function handleReadTasksTool(
       tagRootId: parsedScopes.tagRootId,
       searchQuery,
       filterTag,
+      excludeTags,
     });
     return mcpToolResult(rpcId, tasks);
   } catch (error) {
@@ -675,7 +690,7 @@ function getToolsList() {
     {
       name: "readTasks",
       description:
-        "Return tasks for the authenticated user in manual order. By default, only non-closed tasks are returned. Supports optional full-text search via searchQuery and tag filtering via filterTag.",
+        "Return tasks for the authenticated user in manual order. By default, only non-closed tasks are returned. Supports optional full-text search via searchQuery, tag filtering via filterTag, and leaving out tags via excludeTags.",
       inputSchema: {
         type: "object",
         additionalProperties: false,
@@ -693,6 +708,12 @@ function getToolsList() {
             type: "string",
             description:
               "Tag name filter using trimmed/lowercased closest-match logic: exact match first, then prefix/contains variants. Results include tasks at/under the matched tag.",
+          },
+          excludeTags: {
+            type: "array",
+            items: { type: "string", minLength: 1 },
+            description:
+              "Leave out tasks that have any of these tags or a tag nested under them. Untagged tasks are kept. Names must match an existing tag exactly (ignoring case and surrounding whitespace); an unknown name is an error. Combines with filterTag, for example to read a tag without one of its sub-tags.",
           },
         },
       },
