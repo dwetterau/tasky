@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import {
+  combinedPercents,
   stackDiverging,
   isSessionLive,
   type IntradaySeries,
@@ -226,10 +227,6 @@ export function IntradayChart({
     const visible = allSeries
       .map((series) => ({ series, rank: liveRanks.get(series.key) ?? null }))
       .filter(({ series }) => !hidden.has(series.key));
-    const baseline = visible.reduce(
-      (sum, { series }) => sum + series.baseline,
-      0,
-    );
     const values = times.map((_, index) =>
       visible.reduce((sum, { series }) => sum + series.values[index]!, 0),
     );
@@ -303,10 +300,14 @@ export function IntradayChart({
           Math.abs(a.points.at(-1) ?? 0) - Math.abs(b.points.at(-1) ?? 0),
       );
     }
+    const percents = combinedPercents(
+      visible.map(({ series }) => series),
+      times.length,
+    );
     return {
       lines: drawn,
       total: {
-        baseline,
+        percent: percents.at(-1) ?? 0,
         values,
         latestValue: visible.reduce(
           (sum, { series }) => sum + series.latestValue,
@@ -316,9 +317,9 @@ export function IntradayChart({
           (sum, { series }) => sum + latestDollars(series),
           0,
         ),
-        points: values.map((value, index) =>
+        points: values.map((_, index) =>
           mode === "percent"
-            ? percentChange(value, baseline)
+            ? percents[index]!
             : visible.reduce(
                 (sum, { series }) => sum + dollarsAt(series, index),
                 0,
@@ -551,7 +552,7 @@ export function IntradayChart({
     );
   };
   const totalChange = total.latestChange;
-  const totalPercent = percentChange(total.latestValue, total.baseline);
+  const totalPercent = total.percent;
   const rows = allSeries
     .map((series) => ({
       series,

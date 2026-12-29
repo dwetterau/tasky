@@ -83,6 +83,7 @@ it("combines duplicate tickers and empty cash positions", () => {
       overrides.shares === 0 ? null : overrides.currentValue / overrides.shares,
     gainLoss: overrides.currentValue - overrides.costBasis,
     gainLossPercent: 0,
+    costedFraction: 1,
     createdAt: "2026-01-01T00:00:00.000Z",
   });
   const aggregated = aggregateHoldingsByTicker([

@@ -41,6 +41,8 @@ export type LiveHoldingInput = {
   currentValue: number;
   gainLoss: number;
   gainLossPercent: number;
+  /** Part of the value, 0 to 1, whose cost is recorded; all when omitted. */
+  costedFraction?: number;
   dayReturn?: number | null;
   dayReturnPercent?: number | null;
 };
@@ -91,7 +93,8 @@ export function applyLiveQuotes<T extends LiveHoldingInput>(
     }
     const currentValue = holding.shares * quote.price;
     const dayReturn = holding.shares * (quote.price - quote.previousClose);
-    const gainLoss = currentValue - holding.costBasis;
+    const gainLoss =
+      currentValue * (holding.costedFraction ?? 1) - holding.costBasis;
     return {
       ...holding,
       live: true,
@@ -131,6 +134,8 @@ export type IntradaySeries = {
    * `values` minus `baseline` because share counts changed along the way.
    */
   gains?: number[];
+  /** What was held going into each step of `gains`, at the price before it. */
+  held?: number[];
   /** Price-only percent change, for a holding no longer held. */
   percents?: number[];
   /** Value at the previous close. */
@@ -180,6 +185,35 @@ export function buildIntradaySeries(
     .sort(
       (a, b) => b.latestValue - a.latestValue || a.key.localeCompare(b.key),
     );
+}
+
+/**
+ * Percent change of several holdings together at each time, compounded step by
+ * step against what was held going into it. Without share changes this is just
+ * the change in their combined value.
+ */
+export function combinedPercents(
+  series: IntradaySeries[],
+  length: number,
+): number[] {
+  let growth = 1;
+  return Array.from({ length }, (_, index) => {
+    let held = 0;
+    let gained = 0;
+    for (const entry of series) {
+      const before = index === 0 ? entry.baseline : entry.values[index - 1]!;
+      if (entry.gains && entry.held) {
+        held += entry.held[index]!;
+        gained +=
+          entry.gains[index]! - (index === 0 ? 0 : entry.gains[index - 1]!);
+      } else {
+        held += before;
+        gained += entry.values[index]! - before;
+      }
+    }
+    if (held > 0) growth *= 1 + gained / held;
+    return (growth - 1) * 100;
+  });
 }
 
 export type StackedPoint = { time: number; lower: number; upper: number };
@@ -505,10 +539,11 @@ export function buildWindowSeries(
     }
   }
 
-  const gainsFor = (key: string, quote: LiveQuote): number[] => {
+  const gainsFor = (key: string, quote: LiveQuote) => {
     let previous = quote.previousClose;
     let gained = 0;
-    return quote.prices.map((price, index) => {
+    const held: number[] = [];
+    const gains = quote.prices.map((price, index) => {
       const at = sessionOf[index]!;
       const overnight = session.times[index] === sessions[at]?.open;
       const date = overnight
@@ -516,10 +551,13 @@ export function buildWindowSeries(
           ? (session.baselineDate ?? sessions[0]!.date)
           : sessions[at - 1]!.date
         : sessions[at]!.date;
-      gained += sharesOn(key, date) * (price - previous);
+      const shares = sharesOn(key, date);
+      held.push(shares * previous);
+      gained += shares * (price - previous);
       previous = price;
       return gained;
     });
+    return { gains, held };
   };
 
   const held = holdings
@@ -546,7 +584,7 @@ export function buildWindowSeries(
         latestValue: holding.shares * quote.price,
         latestPrice: quote.price,
         values: quote.prices.map((price) => holding.shares * price),
-        gains: gainsFor(key, quote),
+        ...gainsFor(key, quote),
       };
     });
   const former = [...formerNames].map(([key, name]): IntradaySeries => {
@@ -560,7 +598,7 @@ export function buildWindowSeries(
       latestValue: 0,
       latestPrice: quote.price,
       values: quote.prices.map(() => 0),
-      gains: gainsFor(key, quote),
+      ...gainsFor(key, quote),
       percents: quote.prices.map(
         (price) => (price / quote.previousClose - 1) * 100,
       ),

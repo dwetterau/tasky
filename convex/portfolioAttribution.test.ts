@@ -100,7 +100,7 @@ describe("portfolio attribution", () => {
       "AAA",
       "BBB",
     ]);
-    expect(result.total).toEqual({
+    expect(result.total).toMatchObject({
       startValue: 110,
       endValue: 140,
       priceEffect: 20,
@@ -122,7 +122,7 @@ describe("change since a baseline", () => {
       { ticker: "aaa", quantity: 60, value: 540 },
     ]);
     // Today's 60 shares times the $1 drop would claim only -$60.
-    expect(total).toEqual({
+    expect(total).toMatchObject({
       startValue: 1200,
       endValue: 540,
       priceEffect: -100,

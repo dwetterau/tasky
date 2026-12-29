@@ -8,6 +8,8 @@ export type TimelineInputPoint = {
     value: number;
     quantity?: number;
   }>;
+  /** Shares owned on this date in accounts not yet being recorded. */
+  untracked?: Array<{ ticker: string; quantity: number }>;
 };
 
 /**

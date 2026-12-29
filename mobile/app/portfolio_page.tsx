@@ -411,7 +411,9 @@ function HoldingRow({ holding }: { holding: Holding }) {
           ]}
           numberOfLines={1}
         >
-          {formatPercent(holding.gainLossPercent)}
+          {holding.costedFraction === 0
+            ? "—"
+            : formatPercent(holding.gainLossPercent)}
         </Text>
       </View>
     </View>
@@ -1089,7 +1091,6 @@ export default function PortfolioPage() {
         <PortfolioMap
           key={selectedKey ?? "default"}
           holdings={portfolio.holdings}
-          totalValue={portfolio.summary.totalCurrentValue}
           latestPriceDate={portfolio.summary.latestPriceDate}
           historyPoints={
             snapshotHistory?.status === "ok" ? snapshotHistory.points : []

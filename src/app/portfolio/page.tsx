@@ -7,9 +7,13 @@ import { ResponsiveContainer, Treemap } from "recharts";
 import type { TreemapNode } from "recharts/types/chart/Treemap";
 import { api } from "../../../convex/_generated/api";
 import {
-  attributeSinceBaseline,
-  holdingKey,
-} from "../../../convex/lib/portfolioAttribution";
+  findBaseline,
+  isPeriod,
+  measurePerformance,
+  shiftDate,
+  type ChangeEffects,
+  type Horizon,
+} from "../../../convex/lib/portfolioPeriod";
 import { Navigation } from "@/components/Navigation";
 import { SignIn } from "@/components/SignIn";
 import { proxyFor } from "@/lib/fundProxies";
@@ -39,7 +43,6 @@ import { formatEffect, ValueOverTime } from "./ValueOverTime";
 
 type Portfolio = FunctionReturnType<typeof api.portfolios.list>[number];
 type ScopeMode = "all" | "single" | "custom";
-type Horizon = "1d" | "1w" | "1m" | "3m" | "ytd" | "total";
 type ChartView = "map" | "bars" | "time";
 type OverTimeView = "detailed" | "snapshot";
 
@@ -84,6 +87,14 @@ function formatSharePrice(value: number | null): string {
 function formatPercent(value: number | null): string {
   if (value === null) return "No baseline";
   return `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+}
+
+function formatShortDate(date: string): string {
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  }).format(new Date(`${date}T12:00:00.000Z`));
 }
 
 function formatSnapshotDateTime(value: number): string {
@@ -134,8 +145,6 @@ function toneClass(value: number | null): string {
     : "text-red-600 dark:text-red-400";
 }
 
-type ChangeEffects = { priceEffect: number; quantityEffect: number };
-
 type HoldingDetail = {
   id: string;
   ticker: string;
@@ -143,6 +152,8 @@ type HoldingDetail = {
   value: number;
   sharePrice: number | null;
   returnPercent: number | null;
+  /** First day of prices, when later than the range's own start. */
+  returnSince: string | null;
   /** Change in the position's value, including shares bought or sold. */
   valueChange: number | null;
   /** What that change came from; null on horizons without a baseline. */
@@ -161,7 +172,9 @@ function formatHoldingTitle(detail: HoldingDetail): string {
     detail.companyName
       ? `${detail.ticker} · ${detail.companyName}`
       : detail.ticker,
-    `Return: ${formatPercent(detail.returnPercent)}`,
+    `Return: ${formatPercent(detail.returnPercent)}${
+      detail.returnSince ? ` since ${formatShortDate(detail.returnSince)}` : ""
+    }`,
     `Value: ${withChange(
       formatCurrency(detail.value),
       detail.valueChange === null
@@ -210,30 +223,13 @@ function ValueWithChange({
   );
 }
 
-function ChangeSources({
-  effects,
-  sharesLabel = "shares",
-}: {
-  effects: ChangeEffects;
-  sharesLabel?: string;
-}) {
+function ChangeSources({ effects }: { effects: ChangeEffects }) {
   return (
     <span className="text-xs tabular-nums text-(--muted)">
       {formatEffect(effects.priceEffect)} price ·{" "}
-      {formatEffect(effects.quantityEffect)} {sharesLabel}
+      {formatEffect(effects.quantityEffect)} shares
     </span>
   );
-}
-
-function shiftDate(date: string, horizon: Exclude<Horizon, "1d" | "total">) {
-  const shifted = new Date(`${date}T12:00:00.000Z`);
-  if (horizon === "1w") shifted.setUTCDate(shifted.getUTCDate() - 7);
-  if (horizon === "1m") shifted.setUTCMonth(shifted.getUTCMonth() - 1);
-  if (horizon === "3m") shifted.setUTCMonth(shifted.getUTCMonth() - 3);
-  if (horizon === "ytd") {
-    shifted.setUTCMonth(0, 1);
-  }
-  return shifted.toISOString().slice(0, 10);
 }
 
 function localToday(): string {
@@ -452,7 +448,7 @@ function PortfolioContent() {
   // Map and Bars measure 1D from live prices and Total from cost basis, so
   // only the ranges in between need history there.
   const needsHistory =
-    chartView === "time" || (horizon !== "1d" && horizon !== "total");
+    chartView === "time" || (isPeriod(horizon));
   const [historyStart, setHistoryStart] = useState(neededHistoryStart);
   if (needsHistory && neededHistoryStart < historyStart) {
     setHistoryStart(neededHistoryStart);
@@ -578,7 +574,10 @@ function PortfolioContent() {
       liveSession,
       (snapshot.summary.latestPriceDate ?? "") >= liveSession.sessionDate,
     );
-    const gainLoss = live.totalCurrentValue - snapshot.summary.totalCost;
+    const gainLoss = live.holdings.reduce(
+      (sum, holding) => sum + holding.gainLoss,
+      0,
+    );
     return {
       ...snapshot,
       holdings: live.holdings,
@@ -599,167 +598,43 @@ function PortfolioContent() {
   const shownSession = liveSession ?? (detailedWindow ? windowSession : null);
   const isLive = shownSession !== null && isSessionLive(shownSession);
 
-  const baselinePoint = useMemo(() => {
-    if (
-      horizon === "1d" ||
-      horizon === "total" ||
-      history?.status !== "ok" ||
-      history.points.length === 0
-    ) {
-      return null;
-    }
-    const latestDate =
-      snapshot?.summary.latestPriceDate ??
-      history.points[history.points.length - 1]!.date;
-    const targetDate = shiftDate(latestDate, horizon);
-    // When the period starts before the first snapshot, measure from the
-    // earliest one rather than silently falling back to cost basis.
-    return (
-      history.points.filter((point) => point.date <= targetDate).at(-1) ??
-      history.points[0]!
-    );
-  }, [history, horizon, snapshot?.summary.latestPriceDate]);
-
-  // How the value itself moved over the period, sales and purchases included.
-  // Returns below follow price alone, so the two differ once shares change.
-  const attribution = useMemo(
+  const baselinePoint = useMemo(
     () =>
-      baselinePoint && history?.status === "ok" && view?.status === "ok"
-        ? attributeSinceBaseline(
+      history?.status === "ok"
+        ? findBaseline(
             history.points,
-            baselinePoint.date,
-            view.holdings.map((holding) => ({
-              ticker: holding.ticker,
-              quantity: holding.shares,
-              value: holding.currentValue,
-            })),
+            horizon,
+            snapshot?.summary.latestPriceDate ?? null,
+            today,
           )
         : null,
-    [baselinePoint, history, view],
+    [history, horizon, snapshot?.summary.latestPriceDate, today],
   );
 
-  const holdingsWithReturns = useMemo(() => {
-    if (view?.status !== "ok") return [];
-    const baselineByTicker = new Map(
-      baselinePoint?.holdings.map((holding) => [
-        holding.ticker.trim().toUpperCase(),
-        holding,
-      ]) ?? [],
-    );
-    return view.holdings
-      .filter((holding) => holding.currentValue > 0)
-      .map((holding) => {
-        let returnPercent: number | null;
-        let returnAmount: number | null;
-        let returnBasis: number | null;
-        if (horizon === "1d") {
-          if (holding.dayReturnPercent != null && holding.dayReturn != null) {
-            returnPercent = holding.dayReturnPercent;
-            returnAmount = holding.dayReturn;
-            returnBasis = holding.currentValue - holding.dayReturn;
-          } else {
-            returnPercent = holding.gainLossPercent;
-            returnAmount = holding.gainLoss;
-            returnBasis = holding.costBasis;
-          }
-        } else if (horizon === "total") {
-          returnPercent = holding.gainLossPercent;
-          returnAmount = holding.gainLoss;
-          returnBasis = holding.costBasis;
-        } else if (!holding.ticker) {
-          returnPercent = 0;
-          returnAmount = 0;
-          returnBasis = holding.currentValue;
-        } else {
-          const baseline = baselineByTicker.get(
-            holding.ticker.trim().toUpperCase(),
-          );
-          const currentPrice =
-            holding.currentPrice ??
-            (holding.shares > 0 ? holding.currentValue / holding.shares : null);
-          const baselinePrice =
-            baseline && baseline.quantity > 0
-              ? baseline.value / baseline.quantity
-              : null;
-          if (
-            currentPrice !== null &&
-            baselinePrice !== null &&
-            baselinePrice > 0
-          ) {
-            // Apply the price move to today's shares so quantity changes are
-            // not themselves counted as return and dollars match the percent.
-            returnBasis = baselinePrice * holding.shares;
-            returnAmount = (currentPrice - baselinePrice) * holding.shares;
-            returnPercent =
-              returnBasis > 0 ? (returnAmount / returnBasis) * 100 : null;
-          } else {
-            returnPercent = holding.gainLossPercent;
-            returnAmount = holding.gainLoss;
-            returnBasis = holding.costBasis;
-          }
-        }
-        return { holding, returnPercent, returnAmount, returnBasis };
-      })
-      .sort(
-        (a, b) =>
-          b.holding.currentValue - a.holding.currentValue ||
-          a.holding.ticker.localeCompare(b.holding.ticker),
-      );
-  }, [baselinePoint, horizon, view]);
+  const performance = useMemo(
+    () =>
+      measurePerformance({
+        holdings: view?.status === "ok" ? view.holdings : [],
+        horizon,
+        points: history?.status === "ok" ? history.points : [],
+        baselineDate: baselinePoint?.date ?? null,
+      }),
+    [baselinePoint, history, horizon, view],
+  );
+  const portfolioTotal = performance.total;
 
-  const holdingDetails = useMemo<HoldingDetail[]>(() => {
-    const totalValue =
-      view?.status === "ok" ? view.summary.totalCurrentValue : 0;
-    const attributionByKey = new Map(
-      attribution?.holdings.map((entry) => [entry.key, entry]) ?? [],
-    );
-    const hasPeriod = horizon !== "1d" && horizon !== "total";
-    const startTotalValue = attribution
-      ? attribution.total.startValue
-      : totalValue -
-        holdingsWithReturns.reduce(
-          (sum, entry) => sum + (entry.returnAmount ?? 0),
-          0,
-        );
-    return holdingsWithReturns.map(
-      ({ holding, returnPercent, returnAmount }) => {
-        const allocation =
-          totalValue > 0 ? (holding.currentValue / totalValue) * 100 : null;
-        const change = attributionByKey.get(holdingKey(holding.ticker)) ?? null;
-        const valueChange = change
-          ? change.endValue - change.startValue
-          : hasPeriod
-            ? null
-            : returnAmount;
-        const startAllocation =
-          startTotalValue > 0
-            ? ((holding.currentValue - (valueChange ?? 0)) / startTotalValue) *
-              100
-            : null;
-        return {
-          id: String(holding.id),
-          ticker: holding.ticker || "Cash",
-          companyName: holding.companyName,
-          value: holding.currentValue,
-          sharePrice: holding.currentPrice,
-          returnPercent,
-          valueChange,
-          effects: change,
-          perShareChange:
-            holding.ticker && holding.shares > 0 && returnAmount !== null
-              ? returnAmount / holding.shares
-              : null,
-          allocation,
-          allocationChange:
-            allocation !== null &&
-            startAllocation !== null &&
-            valueChange !== null
-              ? allocation - startAllocation
-              : null,
-        };
-      },
-    );
-  }, [attribution, holdingsWithReturns, horizon, view]);
+  const holdingDetails = useMemo<HoldingDetail[]>(
+    () =>
+      performance.holdings.map(({ holding, ...measured }) => ({
+        ...measured,
+        id: String(holding.id),
+        ticker: holding.ticker || "Cash",
+        companyName: holding.companyName,
+        value: holding.currentValue,
+        sharePrice: holding.currentPrice,
+      })),
+    [performance],
+  );
 
   const chartData = useMemo<ChartDatum[]>(
     () =>
@@ -775,51 +650,6 @@ function PortfolioContent() {
       })),
     [holdingDetails],
   );
-
-  // The header's percent follows price; its dollars follow the value shown
-  // next to them, so shares sold or bought are part of the change.
-  const selectedReturn = useMemo(() => {
-    if (view?.status !== "ok") {
-      return { percent: null, amount: null };
-    }
-    if (horizon === "1d") {
-      return view.summary.dayReturnPercent !== null &&
-        view.summary.dayReturn !== null
-        ? {
-            percent: view.summary.dayReturnPercent,
-            amount: view.summary.dayReturn,
-          }
-        : {
-            percent: view.summary.gainLossPercent,
-            amount: view.summary.gainLoss,
-          };
-    }
-    if (horizon === "total") {
-      return {
-        percent: view.summary.gainLossPercent,
-        amount: view.summary.gainLoss,
-      };
-    }
-    const included = holdingsWithReturns.filter(
-      (
-        entry,
-      ): entry is typeof entry & {
-        returnAmount: number;
-        returnBasis: number;
-      } => entry.returnAmount !== null && entry.returnBasis !== null,
-    );
-    const amount = included.reduce((sum, entry) => sum + entry.returnAmount, 0);
-    const basis = included.reduce((sum, entry) => sum + entry.returnBasis, 0);
-    return {
-      percent:
-        included.length > 0 && basis > 0
-          ? (amount / basis) * 100
-          : view.summary.gainLossPercent,
-      amount: attribution
-        ? attribution.total.endValue - attribution.total.startValue
-        : null,
-    };
-  }, [attribution, holdingsWithReturns, horizon, view]);
 
   // Without live prices a single day is not a trend, so the 1D horizon
   // falls back to charting the past week of snapshots.
@@ -1178,24 +1008,26 @@ function PortfolioContent() {
                     {formatCurrency(
                       (view ?? snapshot).summary.totalCurrentValue,
                     )}
-                    {selectedReturn.amount === null ? null : (
+                    {portfolioTotal.valueChange === null ? null : (
                       <span
-                        className={`ml-1.5 text-sm font-medium ${toneClass(selectedReturn.amount)}`}
+                        className={`ml-1.5 text-sm font-medium ${toneClass(portfolioTotal.valueChange)}`}
                       >
-                        {formatSignedCurrency(selectedReturn.amount)}
+                        {formatSignedCurrency(portfolioTotal.valueChange)}
                       </span>
                     )}
                   </span>
-                  {attribution ? (
-                    <ChangeSources
-                      effects={attribution.total}
-                      // Accounts first recorded mid-period arrive as shares.
-                      sharesLabel={
-                        baselinePoint?.untracked?.length
-                          ? "shares and newly recorded accounts"
-                          : "shares"
-                      }
-                    />
+                  {portfolioTotal.effects ? (
+                    <ChangeSources effects={portfolioTotal.effects} />
+                  ) : null}
+                  {portfolioTotal.recordedValue >= 0.5 ? (
+                    <span
+                      className="text-xs tabular-nums text-(--muted)"
+                      title="Already owned, in accounts whose snapshots begin during this period. Counted from their first snapshot, not as a change."
+                    >
+                      excludes{" "}
+                      {formatEffect(portfolioTotal.recordedValue).slice(1)}{" "}
+                      first recorded later
+                    </span>
                   ) : null}
                 </dd>
               </div>
@@ -1207,12 +1039,12 @@ function PortfolioContent() {
                 <dd className="flex items-baseline gap-2">
                   <span
                     className={`text-lg font-semibold leading-tight tabular-nums ${
-                      (selectedReturn.percent ?? 0) >= 0
+                      (portfolioTotal.returnPercent ?? 0) >= 0
                         ? "text-emerald-600 dark:text-emerald-400"
                         : "text-red-600 dark:text-red-400"
                     }`}
                   >
-                    {formatPercent(selectedReturn.percent)}
+                    {formatPercent(portfolioTotal.returnPercent)}
                   </span>
                   <span className="truncate text-xs text-(--muted)">
                     {horizonDescription}
@@ -1405,6 +1237,7 @@ function PortfolioContent() {
                   ) : (
                     <ReturnBars
                       data={chartData}
+                      overallReturn={portfolioTotal.returnPercent}
                       hoveredId={hoveredId}
                       onHover={setHoveredId}
                     />
@@ -1421,7 +1254,12 @@ function PortfolioContent() {
                     </p>
                   </div>
                   <div>
-                    <p className="text-xs text-(--muted)">Return</p>
+                    <p className="text-xs text-(--muted)">
+                      Return
+                      {activeEntry.returnSince
+                        ? ` since ${formatShortDate(activeEntry.returnSince)}`
+                        : ""}
+                    </p>
                     <p
                       className={`font-semibold tabular-nums ${
                         (activeEntry.returnPercent ?? 0) >= 0

@@ -148,7 +148,7 @@ describe("portfolio MCP tool", () => {
       startDate: "2026-02-02",
       portfolioName: undefined,
     });
-    expect(data.total).toEqual({
+    expect(data.total).toMatchObject({
       startValue: 150,
       endValue: 105,
       priceEffect: 10,

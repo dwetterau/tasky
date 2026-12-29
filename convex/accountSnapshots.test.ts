@@ -223,14 +223,19 @@ it("reports shares an account already held before its snapshots began", () => {
       snapshot("new", "2026-11-25", [
         // Cost is far from the day's value: held long before tracking began.
         ["AAA", 7, 350, 700],
-        // Cost matches the day's value: bought that day.
+        // Cost matches the day's value, but the account is clearly older.
         ["BBB", 3, 301, 300],
+        ["", 0, 40, 40],
       ]),
     ],
     ["old", "new"],
   );
 
-  expect(points[0]!.untracked).toEqual([{ ticker: "AAA", quantity: 7 }]);
+  expect(points[0]!.untracked).toEqual([
+    { ticker: "", quantity: 40 },
+    { ticker: "AAA", quantity: 7 },
+    { ticker: "BBB", quantity: 3 },
+  ]);
   expect(points[0]!.holdings.map((holding) => holding.quantity)).toEqual([5]);
   expect(points[1]!.untracked).toBeUndefined();
 });

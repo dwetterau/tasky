@@ -3,6 +3,7 @@ import {
   applyLiveQuotes,
   buildIntradaySeries,
   buildWindowSeries,
+  combinedPercents,
   isSessionLive,
   mergeIntradayTip,
   mergeLiveTip,
@@ -345,5 +346,39 @@ describe("mergeIntradayTip", () => {
     expect(
       mergeIntradayTip(session, poll({ sessionDate: "2026-11-30" })),
     ).toBeNull();
+  });
+});
+
+describe("combinedPercents", () => {
+  const series = (
+    overrides: Partial<ReturnType<typeof buildIntradaySeries>[number]>,
+  ) => ({
+    key: "AAA",
+    label: "AAA",
+    name: "AAA",
+    live: true,
+    baseline: 1000,
+    latestValue: 0,
+    latestPrice: null,
+    values: [1100, 1210],
+    ...overrides,
+  });
+
+  it("is the change in value while share counts hold still", () => {
+    const cash = series({ baseline: 1000, values: [1000, 1000] });
+    const [first, second] = combinedPercents([series({}), cash], 2);
+    expect(first).toBeCloseTo(5);
+    expect(second).toBeCloseTo(10.5);
+  });
+
+  it("counts what was held at the time after a sale", () => {
+    // Price +10%, then nine tenths sold, then +10% on what is left.
+    const sold = series({
+      baseline: 100,
+      values: [110, 121],
+      gains: [100, 111],
+      held: [1000, 110],
+    });
+    expect(combinedPercents([sold], 2)[1]).toBeCloseTo(21);
   });
 });

@@ -112,6 +112,7 @@ type Effects = {
   endValue: number;
   priceEffect: number;
   quantityEffect: number;
+  recordedValue: number;
 };
 
 const NO_EFFECTS: Effects = {
@@ -119,6 +120,7 @@ const NO_EFFECTS: Effects = {
   endValue: 0,
   priceEffect: 0,
   quantityEffect: 0,
+  recordedValue: 0,
 };
 
 function colorFor(series: TimelineSeries): string {
@@ -222,6 +224,7 @@ function sumEffects(effects: Effects[]): Effects {
       endValue: total.endValue + effect.endValue,
       priceEffect: total.priceEffect + effect.priceEffect,
       quantityEffect: total.quantityEffect + effect.quantityEffect,
+      recordedValue: total.recordedValue + effect.recordedValue,
     }),
     NO_EFFECTS,
   );
@@ -355,6 +358,7 @@ export function ValueOverTime({
       .filter((point) => windowStart === null || point.date >= windowStart)
       .map((point) => ({
         date: point.date,
+        untracked: point.untracked,
         holdings: point.holdings.map((holding) => ({
           ticker: holding.ticker,
           quantity: holding.quantity ?? 0,
@@ -503,6 +507,13 @@ export function ValueOverTime({
     ? (effectsByKey.get(detailSingle.key) ?? null)
     : null;
   const detailEffects = effectsFor(detailSeries);
+  // The first price known in the range, in today's terms if shares were split.
+  const detailStartPrice =
+    detailAttribution?.endPrice != null &&
+    detailAttribution.priceReturnPercent !== null
+      ? detailAttribution.endPrice /
+        (1 + detailAttribution.priceReturnPercent / 100)
+      : (detailAttribution?.startPrice ?? null);
 
   const handleMove = (event: MouseEvent<SVGSVGElement>) => {
     if (timeline.days.length === 0 || plotWidth <= 0) return;
@@ -681,7 +692,7 @@ export function ValueOverTime({
     .map((series) => series.label)
     .join(", ");
   const activeMode = MODES.find((option) => option.value === mode)!;
-  const netChange = shownEffects.endValue - shownEffects.startValue;
+  const netChange = shownEffects.priceEffect + shownEffects.quantityEffect;
 
   return (
     <div>
@@ -717,7 +728,7 @@ export function ValueOverTime({
         {timeline.days.length > 1 ? (
           <dl
             className="flex shrink-0 flex-wrap items-baseline gap-x-4 gap-y-1 text-xs tabular-nums"
-            title="Change across the charted range for the holdings shown. Price and Shares add up to the net change."
+            title="Change across the charted range for the holdings shown. Price and Shares add up to the change in brackets."
           >
             <div className="flex items-baseline gap-1.5">
               <dt className="text-(--muted)">
@@ -746,6 +757,17 @@ export function ValueOverTime({
                 {formatEffect(shownEffects.quantityEffect)}
               </dd>
             </div>
+            {shownEffects.recordedValue >= 0.5 ? (
+              <div
+                className="flex items-baseline gap-1.5"
+                title="Already owned, in accounts whose snapshots begin during this range. Not counted as a change."
+              >
+                <dt className="text-(--muted)">First recorded</dt>
+                <dd className="font-semibold">
+                  {formatEffect(shownEffects.recordedValue)}
+                </dd>
+              </div>
+            ) : null}
           </dl>
         ) : null}
       </div>
@@ -1283,30 +1305,34 @@ export function ValueOverTime({
           <div>
             <p className="text-(--muted)">Value</p>
             <p className="text-sm font-semibold">
-              {formatCompactCurrency(detailEffects.startValue)} →{" "}
+              {/* From its first snapshot, if that came later. */}
+              {formatCompactCurrency(
+                detailEffects.startValue + detailEffects.recordedValue,
+              )}{" "}
+              →{" "}
               {formatCompactCurrency(detailEffects.endValue)}
             </p>
             <p
               className={priceTone(
-                detailEffects.endValue - detailEffects.startValue,
+                detailEffects.priceEffect + detailEffects.quantityEffect,
               )}
             >
-              {formatEffect(detailEffects.endValue - detailEffects.startValue)}
+              {formatEffect(detailEffects.priceEffect + detailEffects.quantityEffect)}
             </p>
           </div>
           <div>
             <p className="text-(--muted)">Price per share</p>
             <p className="text-sm font-semibold">
               {detailAttribution &&
-              (detailAttribution.startPrice !== null ||
+              (detailStartPrice !== null ||
                 detailAttribution.endPrice !== null)
-                ? `${formatPrice(detailAttribution.startPrice)} → ${formatPrice(detailAttribution.endPrice)}`
+                ? `${formatPrice(detailStartPrice)} → ${formatPrice(detailAttribution.endPrice)}`
                 : "—"}
             </p>
             <p className="text-(--muted)">
               {detailAttribution
                 ? (formatRelativeChange(
-                    detailAttribution.startPrice ?? 0,
+                    detailStartPrice ?? 0,
                     detailAttribution.endPrice ?? 0,
                   ) ?? (detailSingle ? "No per-share price" : ""))
                 : "Varies by holding"}
@@ -1330,7 +1356,9 @@ export function ValueOverTime({
                   (detailAttribution.startQuantity > 0
                     ? "Closed"
                     : detailAttribution.endQuantity > 0
-                      ? "Opened"
+                      ? detailAttribution.recordedValue > 0
+                        ? "First recorded in this range"
+                        : "Opened"
                       : ""))
                 : "Varies by holding"}
             </p>
@@ -1353,7 +1381,7 @@ export function ValueOverTime({
 
       <div
         className="flex flex-wrap items-center gap-x-2 gap-y-1 border-t border-(--card-border) px-3 py-2 text-xs text-(--muted)"
-        title="A day is only charted when every account in scope has a snapshot for it."
+        title="An account that skipped a day keeps its last known shares for it."
       >
         <svg
           width={12}

@@ -21,6 +21,7 @@ import {
   type AccountSnapshotPosition,
 } from "./lib/accountSnapshots";
 import { isCashEquivalentTicker } from "./lib/cashEquivalents";
+import { dayGain } from "./lib/portfolioPeriod";
 import {
   fillSnapshotGap,
   findSnapshotGaps,
@@ -186,6 +187,28 @@ function currentPriceFromValueAndQuantity(
   return v / q;
 }
 
+function isBlank(value: unknown): boolean {
+  return value === undefined || value === null || value === "";
+}
+
+/**
+ * Gain against cost basis. A position whose cost was never entered has no
+ * known gain; counting its whole value as one would swamp the real ones.
+ */
+export function gainAgainstCost(holding: {
+  currentValue: number;
+  costBasis: number;
+  costedFraction: number;
+}) {
+  const gainLoss =
+    holding.currentValue * holding.costedFraction - holding.costBasis;
+  return {
+    gainLoss,
+    gainLossPercent:
+      holding.costBasis > 0 ? (gainLoss / holding.costBasis) * 100 : 0,
+  };
+}
+
 export function calculateHolding(record: AirtableRecord) {
   const shares = asNumber(record.fields.Quantity);
   const ticker = asString(record.fields.Ticker).trim().toUpperCase();
@@ -193,14 +216,18 @@ export function calculateHolding(record: AirtableRecord) {
   const rawCostBasis = record.fields["Cost Basis"];
   const costBasis =
     (!ticker || isCashEquivalentTicker(ticker)) &&
-    (rawCostBasis === undefined || rawCostBasis === null || rawCostBasis === "")
+    isBlank(rawCostBasis)
       ? currentValue
       : asNumber(rawCostBasis);
   const currentPrice = currentPriceFromValueAndQuantity(
     record.fields.Value,
     shares,
   );
-  const gainLoss = currentValue - costBasis;
+  const costedFraction =
+    ticker && currentValue > 0 && isBlank(rawCostBasis) &&
+    !isCashEquivalentTicker(ticker)
+      ? 0
+      : 1;
 
   return {
     id: record.id,
@@ -210,8 +237,9 @@ export function calculateHolding(record: AirtableRecord) {
     shares,
     currentPrice,
     currentValue,
-    gainLoss,
-    gainLossPercent: costBasis > 0 ? (gainLoss / costBasis) * 100 : 0,
+    ...gainAgainstCost({ currentValue, costBasis, costedFraction }),
+    /** Part of the value, 0 to 1, whose cost basis is recorded. */
+    costedFraction,
     targetAllocation: targetPercentFromAirtable(record.fields["Target %"]),
     createdAt: record.createdTime ?? new Date().toISOString(),
   };
@@ -247,6 +275,9 @@ export function aggregateHoldingsByTicker(
       continue;
     }
 
+    const costedValue =
+      existing.currentValue * existing.costedFraction +
+      holding.currentValue * holding.costedFraction;
     existing.shares += holding.shares;
     existing.costBasis += holding.costBasis;
     existing.currentValue += holding.currentValue;
@@ -261,11 +292,9 @@ export function aggregateHoldingsByTicker(
     }
     existing.currentPrice =
       existing.shares === 0 ? null : existing.currentValue / existing.shares;
-    existing.gainLoss = existing.currentValue - existing.costBasis;
-    existing.gainLossPercent =
-      existing.costBasis > 0
-        ? (existing.gainLoss / existing.costBasis) * 100
-        : 0;
+    existing.costedFraction =
+      existing.currentValue > 0 ? costedValue / existing.currentValue : 1;
+    Object.assign(existing, gainAgainstCost(existing));
   }
   return [...aggregated.values()];
 }
@@ -1522,6 +1551,7 @@ export const getSnapshot = action({
         currentValue: v.number(),
         gainLoss: v.number(),
         gainLossPercent: v.number(),
+        costedFraction: v.number(),
         targetAllocation: v.union(v.number(), v.null()),
         createdAt: v.string(),
         latestPriceDate: v.optional(v.union(v.string(), v.null())),
@@ -1641,8 +1671,19 @@ export async function readPortfolioSnapshot(
     let latestSnapshotDate: string | null = null;
     let latestSnapshotCapturedAt: number | null = null;
     let previousSnapshotDate: string | null = null;
-    let previousPortfolioValue: number | null = null;
-    const previousValuesByTicker = new Map<string, number>();
+    let hasPrevious = false;
+    const previousByTicker = new Map<
+      string,
+      { quantity: number; value: number }
+    >();
+    const addPrevious = (rawTicker: string, quantity: number, value: number) => {
+      const ticker = rawTicker.trim().toUpperCase();
+      const existing = previousByTicker.get(ticker);
+      previousByTicker.set(ticker, {
+        quantity: (existing?.quantity ?? 0) + quantity,
+        value: (existing?.value ?? 0) + value,
+      });
+    };
     if (_includePriceStatus && accountRecordIds.size > 0) {
       try {
         const snapshots = await readCachedAccountSnapshots(
@@ -1683,30 +1724,19 @@ export async function readPortfolioSnapshot(
           latestSnapshotDate = marketDates.sort().at(-1) ?? latestSnapshotDate;
           previousSnapshotDate =
             previousMarketDates.sort().at(-1) ?? previousSnapshotDate;
-          previousPortfolioValue = latestPositions.reduce(
-            (sum, position) => sum + position.previousValue!,
-            0,
-          );
+          hasPrevious = true;
           for (const position of latestPositions) {
-            const ticker = position.ticker.trim().toUpperCase();
-            previousValuesByTicker.set(
-              ticker,
-              (previousValuesByTicker.get(ticker) ?? 0) +
-                position.previousValue!,
+            addPrevious(
+              position.ticker,
+              position.quantity,
+              position.previousValue!,
             );
           }
         } else if (previousDay) {
-          previousPortfolioValue = previousDay.snapshots.reduce(
-            (sum, snapshot) => sum + snapshot.totalValue,
-            0,
-          );
+          hasPrevious = true;
           for (const snapshot of previousDay.snapshots) {
             for (const position of snapshot.positions) {
-              const ticker = position.ticker.trim().toUpperCase();
-              previousValuesByTicker.set(
-                ticker,
-                (previousValuesByTicker.get(ticker) ?? 0) + position.value,
-              );
+              addPrevious(position.ticker, position.quantity, position.value);
             }
           }
         }
@@ -1719,29 +1749,15 @@ export async function readPortfolioSnapshot(
       records.map((record) => foldCashEquivalent(calculateHolding(record))),
     );
     const holdingsWithPriceStatus = holdings.map((holding) => {
-      const currentPrice = holding.currentPrice;
-      const currentValue = holding.currentValue;
-      const gainLoss = currentValue - holding.costBasis;
-      const previousValue =
-        previousPortfolioValue === null
-          ? null
-          : (previousValuesByTicker.get(holding.ticker) ?? 0);
-      const dayReturn =
-        previousValue === null ? null : currentValue - previousValue;
+      const day = hasPrevious
+        ? dayGain(holding, previousByTicker.get(holding.ticker))
+        : null;
       return {
         ...holding,
-        currentPrice,
-        currentValue,
-        gainLoss,
-        gainLossPercent:
-          holding.costBasis > 0 ? (gainLoss / holding.costBasis) * 100 : 0,
         latestPriceDate: latestSnapshotDate,
         previousPriceDate: previousSnapshotDate,
-        dayReturn,
-        dayReturnPercent:
-          dayReturn !== null && previousValue !== null && previousValue > 0
-            ? (dayReturn / previousValue) * 100
-            : null,
+        dayReturn: day?.amount ?? null,
+        dayReturnPercent: day?.percent ?? null,
       };
     });
     const totalCost = holdingsWithPriceStatus.reduce(
@@ -1752,11 +1768,21 @@ export async function readPortfolioSnapshot(
       (sum, holding) => sum + holding.currentValue,
       0,
     );
-    const gainLoss = totalCurrentValue - totalCost;
+    const gainLoss = holdingsWithPriceStatus.reduce(
+      (sum, holding) => sum + holding.gainLoss,
+      0,
+    );
+    // The sum of the holdings' own gains, so the two never disagree.
+    const measured = holdingsWithPriceStatus.filter(
+      (holding) => holding.dayReturn !== null,
+    );
     const dayReturn =
-      previousPortfolioValue === null
-        ? null
-        : totalCurrentValue - previousPortfolioValue;
+      measured.length > 0
+        ? measured.reduce((sum, holding) => sum + holding.dayReturn!, 0)
+        : null;
+    const dayBasis =
+      measured.reduce((sum, holding) => sum + holding.currentValue, 0) -
+      (dayReturn ?? 0);
     const visibleHoldings = holdingsWithPriceStatus.filter(
       (holding) => holding.currentValue !== 0,
     );
@@ -1775,10 +1801,8 @@ export async function readPortfolioSnapshot(
         dayReturnDate: latestSnapshotDate,
         dayReturn,
         dayReturnPercent:
-          dayReturn !== null &&
-          previousPortfolioValue !== null &&
-          previousPortfolioValue > 0
-            ? (dayReturn / previousPortfolioValue) * 100
+          dayReturn !== null && dayBasis > 0
+            ? (dayReturn / dayBasis) * 100
             : null,
       },
     };
@@ -1854,6 +1878,13 @@ const snapshotHistoryResult = v.object({
   points: v.array(snapshotHistoryPointValidator),
 });
 
+/**
+ * How much further back to read than asked for, so that an account recorded
+ * monthly is known to exist on the first day returned instead of seeming to
+ * appear at its next snapshot.
+ */
+const HISTORY_LOOKBACK_DAYS = 31;
+
 async function loadSnapshotHistory(
   ctx: ActionCtx,
   userId: string,
@@ -1905,10 +1936,13 @@ async function loadSnapshotHistory(
       userId,
       { apiKey, baseId },
       accountRecordIds,
-      startDate,
+      subtractDays(startDate, HISTORY_LOOKBACK_DAYS),
       stats,
     );
-    const points = buildPortfolioSnapshotHistory(snapshots, accountRecordIds);
+    const points = buildPortfolioSnapshotHistory(
+      snapshots,
+      accountRecordIds,
+    ).filter((point) => point.date >= startDate);
 
     return {
       status: "ok" as const,

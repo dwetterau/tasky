@@ -98,15 +98,16 @@ month, regular hours only, with trading days and early closes taken from
 Alpaca's market calendar.
 
 - Percent change follows price alone, measured from the close before the
-  window.
+  window. The total's percent weighs each move by what was held at the time.
 - Dollar change is a running gain weighted by the shares actually held: each
   session's moves use that day's share count from the account snapshots, and
   the overnight gap into a session uses the previous day's. Buying or selling
   changes how much later moves count but is not itself a gain or loss.
 - An account whose snapshots begin part-way through the window is not assumed
-  to have been empty before. Positions whose cost basis differs from their
-  value on that first day by more than 2% were evidently owned earlier and
-  count for the whole window; positions bought that day count from then.
+  to have been empty before. A position whose cost basis differs from its
+  value on that first day by more than 2% was evidently owned earlier, so the
+  account is older than its snapshots and everything in it counts for the whole
+  window. Otherwise the account is new and counts from that day.
 - Map, Bars and the header figures still use the snapshot baseline on these
   horizons, so their totals can differ slightly from the Detailed chart.
 
@@ -117,6 +118,29 @@ that value since the baseline snapshot, split into the part that came from
 price and the part that came from shares bought or sold
 (`convex/lib/portfolioAttribution.ts`). The return percent follows price alone,
 so selling shares lowers the value but not the return.
+
+The web page and the phone's map share one calculation
+(`convex/lib/portfolioPeriod.ts`), so a holding reads the same in every
+portfolio:
+
+- A holding's return runs from the range's first snapshot or, if it only
+  appears later, from its own first snapshot; the date is then shown. It never
+  falls back to the gain since purchase. Splits are taken out.
+- The portfolio's return is time-weighted: each step's price gain relative to
+  what was held going into it, compounded. It includes holdings sold since.
+- Accounts whose snapshots begin during the range are not counted as money
+  coming in. What they already owned is shown separately as first recorded.
+- An account that skips days between two snapshots, such as one recorded
+  monthly, keeps its last known positions for them, at that day's prices where
+  another account has one.
+- The 1D change multiplies the price move by today's shares, so trades since
+  the last snapshot are not a gain. Cash is flat.
+- Total leaves out positions with no cost basis entered, since their gain is
+  unknown.
+
+`convex/portfolioConsistency.test.ts` invents households at random and checks
+that these figures agree with each other. A trade on the same day as a split
+cannot be told apart from it and is the one case left out.
 
 ## Mutual funds
 
