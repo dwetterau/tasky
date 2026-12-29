@@ -459,22 +459,26 @@ function PortfolioContent() {
     setHistoryStart(neededHistoryStart);
   }
 
-  const scopeArgs = useMemo<PortfolioScope | null>(() => {
-    if (
-      !portfolios ||
-      portfolios.length === 0 ||
-      selectedPortfolios.length === 0
-    ) {
-      return null;
-    }
-    if (scopeMode === "all") return { allPortfolios: true };
-    if (scopeMode === "single") {
-      return { portfolioId: selectedPortfolios[0]!._id };
-    }
-    return {
-      portfolioIds: selectedPortfolios.map((portfolio) => portfolio._id),
-    };
-  }, [portfolios, scopeMode, selectedPortfolios]);
+  // Convex sends the portfolio list again whenever its connection comes back,
+  // so the scope is compared by content: the same portfolios are not a reason
+  // to load their data again.
+  const scopeJson =
+    selectedPortfolios.length === 0
+      ? null
+      : JSON.stringify(
+          (scopeMode === "all"
+            ? { allPortfolios: true }
+            : scopeMode === "single"
+              ? { portfolioId: selectedPortfolios[0]!._id }
+              : {
+                  portfolioIds: selectedPortfolios.map(({ _id }) => _id),
+                }) satisfies PortfolioScope,
+        );
+  const scopeArgs = useMemo(
+    () =>
+      scopeJson === null ? null : (JSON.parse(scopeJson) as PortfolioScope),
+    [scopeJson],
+  );
 
   const { snapshot, isLoading, error } = usePortfolioSnapshot(
     scopeArgs,
@@ -488,6 +492,7 @@ function PortfolioContent() {
     needsHistory,
     refreshVersion,
   );
+  const isHistoryLoading = needsHistory && history === null;
 
   // The 1D horizon runs on live prices; the snapshot stays as the source of
   // share counts and as the fallback when no live price is available.
@@ -842,7 +847,9 @@ function PortfolioContent() {
         ? "Return against cost basis"
         : baselinePoint
           ? `Price return since ${baselinePoint.date}`
-          : "No snapshot baseline for this period";
+          : isHistoryLoading
+            ? "Loading snapshot history…"
+            : "No snapshot baseline for this period";
 
   return (
     <div className="min-h-screen bg-background">
@@ -1082,7 +1089,9 @@ function PortfolioContent() {
                         : "text-red-600 dark:text-red-400"
                     }`}
                   >
-                    {formatPercent(portfolioTotal.returnPercent)}
+                    {isHistoryLoading && portfolioTotal.returnPercent === null
+                      ? "…"
+                      : formatPercent(portfolioTotal.returnPercent)}
                   </span>
                   <span className="truncate text-xs text-(--muted)">
                     {horizonDescription}
@@ -1362,11 +1371,12 @@ function PortfolioContent() {
               ) : null}
             </section>
 
-            {history?.status !== "ok" &&
+            {history &&
+            history.status !== "ok" &&
             horizon !== "1d" &&
             horizon !== "total" ? (
               <p className="mt-3 text-sm text-amber-700 dark:text-amber-300">
-                {history?.message ?? "Snapshot history is unavailable."}
+                {history.message ?? "Snapshot history is unavailable."}
               </p>
             ) : null}
             {error ? (
