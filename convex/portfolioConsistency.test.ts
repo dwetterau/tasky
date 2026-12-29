@@ -34,10 +34,14 @@ function randomFrom(seed: number) {
   };
 }
 
-function dateAt(day: number): string {
+const DATES = Array.from({ length: DAYS }, (_, day) => {
   const date = new Date(`${TODAY}T12:00:00.000Z`);
   date.setUTCDate(date.getUTCDate() - (DAYS - 1 - day));
   return date.toISOString().slice(0, 10);
+});
+
+function dateAt(day: number): string {
+  return DATES[day]!;
 }
 
 type Lot = { quantity: number; cost: number };
@@ -177,9 +181,7 @@ function inventWorld(seed: number) {
   /** Price moves with the split taken out. */
   const trueReturn = (ticker: string, from: string) => {
     const path = prices.get(ticker)!;
-    const day = Array.from({ length: DAYS }, (_, i) => i).find(
-      (i) => dateAt(i) === from,
-    )!;
+    const day = DATES.indexOf(from);
     return (path[DAYS - 1]! / path[day]! - 1) * 100;
   };
   return {
@@ -194,7 +196,8 @@ function inventWorld(seed: number) {
 }
 
 function near(actual: number, expected: number, scale: number, label: string) {
-  if (Math.abs(actual - expected) > 1e-6 * Math.max(1, Math.abs(scale))) {
+  // Written so that a NaN fails too.
+  if (!(Math.abs(actual - expected) <= 1e-6 * Math.max(1, Math.abs(scale)))) {
     throw new Error(`${label}: ${actual} is not ${expected}`);
   }
 }
@@ -204,15 +207,19 @@ describe("portfolio figures agree with each other", () => {
     for (let seed = 1; seed <= WORLDS; seed += 1) {
       const world = inventWorld(seed);
       const ids = world.accounts.map((account) => account.id);
-      const scopes = [ids, ...ids.map((id) => [id]), ids.slice(0, 2)];
+      const scopes = [ids, ...ids.map((id) => [id]), ids.slice(0, 2)].map(
+        (scope) => ({
+          name: scope.join("+"),
+          points: buildPortfolioSnapshotHistory(world.snapshots, scope),
+          holdings: world.holdingsOf(scope),
+        }),
+      );
       for (const horizon of HORIZONS) {
         const seen = new Map<string, number>();
         const totals: number[] = [];
-        for (const scope of scopes) {
-          const label = `world ${seed}, ${horizon}, ${scope.join("+")}`;
-          const points = buildPortfolioSnapshotHistory(world.snapshots, scope);
+        for (const { name, points, holdings } of scopes) {
+          const label = `world ${seed}, ${horizon}, ${name}`;
           const baseline = findBaseline(points, horizon, TODAY, TODAY);
-          const holdings = world.holdingsOf(scope);
           const { holdings: measured, total } = measurePerformance({
             holdings,
             horizon,
