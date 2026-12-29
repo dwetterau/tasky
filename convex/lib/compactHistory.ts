@@ -13,7 +13,7 @@ export type HistoryPoint = {
   totalValue: number;
   totalCostBasis: number;
   holdings: CompactPosition[];
-  untracked?: Array<{ ticker: string; quantity: number }>;
+  untracked?: Array<{ ticker: string; quantity: number; value?: number }>;
 };
 
 type EncodedHistory = {
@@ -24,7 +24,7 @@ type EncodedHistory = {
       totalValue: number,
       totalCostBasis: number,
       holdings: PositionEntry[],
-      untracked?: Array<[ticker: string, quantity: number]>,
+      untracked?: Array<[ticker: string, quantity: number, value?: number]>,
     ]
   >;
 };
@@ -42,7 +42,11 @@ export function encodeHistory(points: HistoryPoint[]): string {
           total,
           cost,
           entries,
-          untracked.map(({ ticker, quantity }) => [ticker, quantity]),
+          untracked.map(({ ticker, quantity, value }) =>
+            value === undefined
+              ? [ticker, quantity]
+              : [ticker, quantity, compactMoney(value)],
+          ),
         ]
       : [date, total, cost, entries];
   });
@@ -59,9 +63,10 @@ export function decodeHistory(data: string): HistoryPoint[] {
     holdings: decode(holdings),
     ...(untracked
       ? {
-          untracked: untracked.map(([ticker, quantity]) => ({
+          untracked: untracked.map(([ticker, quantity, value]) => ({
             ticker,
             quantity,
+            ...(value === undefined ? {} : { value }),
           })),
         }
       : {}),

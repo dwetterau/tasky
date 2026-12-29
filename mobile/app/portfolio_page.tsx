@@ -28,6 +28,7 @@ import {
   decodeHistory,
   type HistoryPoint,
 } from "tasky-convex/lib/compactHistory";
+import { recordedPoints } from "tasky-convex/lib/assumedHoldings";
 import { PortfolioHistoryChart } from "@/components/PortfolioHistoryChart";
 import { PortfolioMap } from "@/components/PortfolioMap";
 
@@ -695,6 +696,10 @@ export default function PortfolioPage() {
     selectedKey === null ? null : (portfolioCache.get(selectedKey) ?? null);
   const snapshotHistory =
     selectedKey === null ? null : (historyCache.get(selectedKey) ?? null);
+  const recordedHistory =
+    snapshotHistory?.status === "ok"
+      ? recordedPoints(snapshotHistory.points, snapshotHistory.startDate)
+      : [];
   const error =
     selectedKey === null ? null : (portfolioErrors.get(selectedKey) ?? null);
   const historyError =
@@ -797,6 +802,7 @@ export default function PortfolioPage() {
           const response = await getSnapshotHistory({
             ...selection.historyArgs,
             client: "ios",
+            assumeEarlier: true,
           });
           if (!response) {
             throw new Error("Tasky session is unavailable.");
@@ -1108,9 +1114,7 @@ export default function PortfolioPage() {
         <>
           <PortfolioHistoryChart
             key={selectedKey ?? "default"}
-            points={
-              snapshotHistory?.status === "ok" ? snapshotHistory.points : []
-            }
+            points={recordedHistory}
             startDate={snapshotHistory?.startDate ?? null}
             isLoading={isHistoryLoading && !snapshotHistory}
             error={historyError}

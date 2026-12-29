@@ -16,12 +16,18 @@ import {
   buildCompleteAccountSnapshotDays,
   buildPortfolioSnapshotHistory,
   createAccountSnapshotPayload,
+  findLateAccounts,
   parseAccountSnapshotPayload,
   type AccountSnapshotPayload,
   type AccountSnapshotPosition,
 } from "./lib/accountSnapshots";
 import { isCashEquivalentTicker } from "./lib/cashEquivalents";
-import { dayGain } from "./lib/portfolioPeriod";
+import {
+  toDailyCloses,
+  weekdays,
+  type DailyCloses,
+} from "./lib/dailyCloses";
+import { dayGain, shiftDate } from "./lib/portfolioPeriod";
 import {
   fillSnapshotGap,
   findSnapshotGaps,
@@ -1852,7 +1858,13 @@ const snapshotHistoryPointValidator = v.object({
     }),
   ),
   untracked: v.optional(
-    v.array(v.object({ ticker: v.string(), quantity: v.number() })),
+    v.array(
+      v.object({
+        ticker: v.string(),
+        quantity: v.number(),
+        value: v.optional(v.number()),
+      }),
+    ),
   ),
 });
 
@@ -1884,6 +1896,77 @@ const snapshotHistoryResult = v.object({
  * appear at its next snapshot.
  */
 const HISTORY_LOOKBACK_DAYS = 31;
+// A ticker nobody had prices for is tried again after a day.
+const MISSING_CLOSES_RETRY_MS = 24 * 60 * 60_000;
+/** Enough before a range's first day to find the market day before it. */
+const RANGE_MARGIN_DAYS = 14;
+
+/** The earliest day any of the page's ranges can start from today. */
+function earliestRangeStart(): string {
+  const today = new Date().toISOString().slice(0, 10);
+  const starts = [shiftDate(today, "3m"), shiftDate(today, "ytd")];
+  return subtractDays(starts.sort()[0]!, RANGE_MARGIN_DAYS);
+}
+
+/**
+ * Closes for days before an account was recorded. They are over, so each
+ * ticker is fetched once and then served from Convex.
+ */
+async function loadDailyCloses(
+  ctx: ActionCtx,
+  tickers: string[],
+  startDate: string,
+  through: string,
+  stats?: LoadStats,
+): Promise<Map<string, DailyCloses>> {
+  const supported = tickers.filter(supportsMarketPriceLookup);
+  const now = Date.now();
+  const stored = await ctx.runQuery(internal.dailyCloses.read, {
+    tickers: supported,
+  });
+  if (stats) stats.convexBytes += JSON.stringify(stored).length;
+  const closes = new Map<string, DailyCloses>();
+  for (const row of stored) {
+    const covers = row.from <= startDate && row.through >= through;
+    const missing = row.closes.every((close) => close === 0);
+    if (!covers || (missing && now - row.fetchedAt > MISSING_CLOSES_RETRY_MS)) {
+      continue;
+    }
+    closes.set(row.ticker, row);
+  }
+  const wanted = supported.filter((ticker) => !closes.has(ticker));
+  const credentials = getAlpacaCredentials();
+  if (wanted.length === 0 || !credentials) return closes;
+
+  // Far enough back for every range, so that the next one needs no fetch.
+  const ranges = earliestRangeStart();
+  const earliest = startDate < ranges ? startDate : ranges;
+  const from = weekdays(subtractDays(earliest, 3), earliest).at(-1)!;
+  const barsFrom = subtractDays(from, 7);
+  const bars = await fetchBarsFromAlpaca(wanted, barsFrom, through, credentials);
+  await Promise.all(
+    wanted
+      .filter((ticker) => (bars[ticker] ?? []).length === 0)
+      .map(async (ticker) => {
+        bars[ticker] = await fetchBarsFromYahoo(ticker, barsFrom, through);
+      }),
+  );
+  const rows = wanted.map((ticker) => ({
+    ticker,
+    fetchedAt: now,
+    ...toDailyCloses(
+      (bars[ticker] ?? []).map((bar) => ({
+        date: datePart(bar.t),
+        close: bar.c,
+      })),
+      from,
+      through,
+    ),
+  }));
+  await ctx.runMutation(internal.dailyCloses.write, { rows });
+  for (const row of rows) closes.set(row.ticker, row);
+  return closes;
+}
 
 async function loadSnapshotHistory(
   ctx: ActionCtx,
@@ -1891,6 +1974,7 @@ async function loadSnapshotHistory(
   portfolios: PortfolioConfiguration[],
   requestedStartDate?: string,
   stats?: LoadStats,
+  assumeEarlier = false,
 ) {
   const [apiKey, baseId] = await Promise.all([
     getCredential(ctx, userId, portfolioCredentialTypes.airtableApiKey),
@@ -1915,6 +1999,15 @@ async function loadSnapshotHistory(
       : configuredStartDate;
   const startDate =
     requestedStart < configuredStartDate ? configuredStartDate : requestedStart;
+  // A range starts on its own date, whatever the portfolio's start date.
+  const ranges = earliestRangeStart();
+  const readFrom = !assumeEarlier
+    ? startDate
+    : requestedStartDate
+      ? requestedStart
+      : startDate < ranges
+        ? startDate
+        : ranges;
 
   try {
     const accountRecordIds = await readPortfolioAccountIds(
@@ -1936,13 +2029,38 @@ async function loadSnapshotHistory(
       userId,
       { apiKey, baseId },
       accountRecordIds,
-      subtractDays(startDate, HISTORY_LOOKBACK_DAYS),
+      subtractDays(readFrom, HISTORY_LOOKBACK_DAYS),
       stats,
     );
+    // Assumptions go back no further than the ranges need.
+    const assumeFrom = readFrom > ranges ? readFrom : ranges;
+    const late = assumeEarlier
+      ? findLateAccounts(snapshots, accountRecordIds, assumeFrom)
+      : null;
+    let earlier: Parameters<typeof buildPortfolioSnapshotHistory>[2];
+    if (late) {
+      try {
+        earlier = {
+          from: assumeFrom,
+          through: late.through,
+          closes: await loadDailyCloses(
+            ctx,
+            late.tickers,
+            assumeFrom,
+            late.through,
+            stats,
+          ),
+        };
+      } catch (error) {
+        // Without prices, those accounts count from their first snapshot.
+        console.warn("Unable to load earlier prices:", error);
+      }
+    }
     const points = buildPortfolioSnapshotHistory(
       snapshots,
       accountRecordIds,
-    ).filter((point) => point.date >= startDate);
+      earlier,
+    ).filter((point) => point.date >= readFrom);
 
     return {
       status: "ok" as const,
@@ -1996,6 +2114,12 @@ export const getCompactHistory = action({
     portfolioIds: v.optional(v.array(v.id("portfolios"))),
     allPortfolios: v.optional(v.boolean()),
     client: loadClient,
+    /**
+     * Also price what accounts first recorded later evidently held already,
+     * and reach back far enough for every range. Read the result with
+     * withAssumedHoldings or recordedPoints.
+     */
+    assumeEarlier: v.optional(v.boolean()),
   },
   returns: v.object({
     status: v.union(
@@ -2024,6 +2148,7 @@ export const getCompactHistory = action({
           portfolios,
           args.startDate,
           stats,
+          args.assumeEarlier,
         );
         return { ...history, data: encodeHistory(points) };
       },

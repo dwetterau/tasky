@@ -9,15 +9,20 @@ import {
   createAccountSnapshotPayload,
   type AccountSnapshotPayload,
 } from "./lib/accountSnapshots";
+import { withAssumedHoldings } from "./lib/assumedHoldings";
+import { toDailyCloses } from "./lib/dailyCloses";
 import {
   findBaseline,
   isPeriod,
   measurePerformance,
+  shiftDate,
   type Horizon,
 } from "./lib/portfolioPeriod";
 import { aggregateHoldingsByTicker, calculateHolding } from "./portfolio";
 
-const WORLDS = 400;
+// Split up so that no single test comes near the time limit.
+const BATCHES = 8;
+const WORLDS_PER_BATCH = 50;
 const DAYS = 130;
 const TODAY = "2026-12-28";
 const HORIZONS: Horizon[] = ["1w", "1m", "3m", "ytd", "total"];
@@ -54,7 +59,12 @@ function inventWorld(seed: number) {
       let price = between(5, 400);
       return [
         ticker,
-        Array.from({ length: DAYS }, () => (price *= between(0.95, 1.055))),
+        // Markets are closed at weekends.
+        DATES.map((date) =>
+          [0, 6].includes(new Date(date).getUTCDay())
+            ? price
+            : (price *= between(0.95, 1.055)),
+        ),
       ];
     }),
   );
@@ -112,7 +122,9 @@ function inventWorld(seed: number) {
           lot.quantity *= 1 - sold;
           lot.cost *= 1 - sold;
           if (sold === 1) account.lots.delete(ticker);
-        } else {
+        } else if (lot || ticker !== split?.ticker) {
+          // Nothing recorded shows a split that happened while a ticker was
+          // not held, so it is not bought anew here.
           const quantity = between(1, 300);
           account.lots.set(ticker, {
             quantity: (lot?.quantity ?? 0) + quantity,
@@ -184,9 +196,24 @@ function inventWorld(seed: number) {
     const day = DATES.indexOf(from);
     return (path[DAYS - 1]! / path[day]! - 1) * 100;
   };
+  // What the market closed at, adjusted for the split as price feeds are.
+  const closes = new Map(
+    TICKERS.map((ticker) => [
+      ticker,
+      toDailyCloses(
+        prices.get(ticker)!.map((price, day) => ({
+          date: dateAt(day),
+          close: price / (split?.ticker === ticker ? split.ratio : 1),
+        })),
+        dateAt(0),
+        TODAY,
+      ),
+    ]),
+  );
   return {
     accounts,
     snapshots,
+    earlier: { from: dateAt(0), through: TODAY, closes },
     holdingsOf,
     trueReturn,
     hasTrades: trades,
@@ -203,14 +230,22 @@ function near(actual: number, expected: number, scale: number, label: string) {
 }
 
 describe("portfolio figures agree with each other", () => {
-  it(`holds across ${WORLDS} invented households`, () => {
-    for (let seed = 1; seed <= WORLDS; seed += 1) {
+  it.each(
+    Array.from({ length: BATCHES }, (_, batch) => batch * WORLDS_PER_BATCH + 1),
+  )(`holds across ${WORLDS_PER_BATCH} invented households from %i`, (first) => {
+    for (let seed = first; seed < first + WORLDS_PER_BATCH; seed += 1) {
       const world = inventWorld(seed);
       const ids = world.accounts.map((account) => account.id);
       const scopes = [ids, ...ids.map((id) => [id]), ids.slice(0, 2)].map(
         (scope) => ({
           name: scope.join("+"),
-          points: buildPortfolioSnapshotHistory(world.snapshots, scope),
+          points: withAssumedHoldings(
+            buildPortfolioSnapshotHistory(
+              world.snapshots,
+              scope,
+              world.earlier,
+            ),
+          ),
           holdings: world.holdingsOf(scope),
         }),
       );
@@ -220,6 +255,15 @@ describe("portfolio figures agree with each other", () => {
         for (const { name, points, holdings } of scopes) {
           const label = `world ${seed}, ${horizon}, ${name}`;
           const baseline = findBaseline(points, horizon, TODAY, TODAY);
+          // The range starts on its own date, not on an account's first day.
+          if (isPeriod(horizon)) {
+            const start = shiftDate(TODAY, horizon);
+            const expected = start < dateAt(0) ? dateAt(0) : start;
+            const gap = Date.parse(expected) - Date.parse(baseline!.date);
+            if (gap < 0 || gap > 3 * 86_400_000) {
+              throw new Error(`${label}: starts ${baseline!.date}`);
+            }
+          }
           const { holdings: measured, total } = measurePerformance({
             holdings,
             horizon,
@@ -249,6 +293,9 @@ describe("portfolio figures agree with each other", () => {
               );
             }
             if (!isPeriod(horizon) || !ticker) continue;
+            if (!world.hasTrades && entry.returnSince !== null) {
+              throw new Error(`${at}: starts late, ${entry.returnSince}`);
+            }
             // The return is the ticker's own, whichever portfolio it is in.
             if (entry.returnPercent !== null) {
               const from = entry.returnSince ?? baseline!.date;
@@ -286,9 +333,10 @@ describe("portfolio figures agree with each other", () => {
           }
 
           if (isPeriod(horizon)) {
-            // Start, change and newly recorded value account for today's value.
+            near(total.recordedValue, 0, value, `${label}: recorded later`);
+            // Start and change account for today's value.
             near(
-              baseline!.totalValue + total.valueChange! + total.recordedValue,
+              baseline!.totalValue + total.valueChange!,
               value,
               value,
               `${label}: value`,
@@ -302,8 +350,8 @@ describe("portfolio figures agree with each other", () => {
             );
           }
         }
-        // Separate portfolios add up to All, unless one is recorded so rarely
-        // that its own range has to start earlier.
+        // Separate portfolios add up to All, except that an account recorded
+        // rarely is priced in between only from what the others recorded.
         if (world.hasMonthly) continue;
         const [all, ...single] = totals.slice(0, 1 + ids.length);
         near(

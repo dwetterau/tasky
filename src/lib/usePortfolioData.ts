@@ -151,6 +151,7 @@ export function usePortfolioHistory(
         ...scope,
         ...(startDate ? { startDate } : {}),
         client: "web",
+        assumeEarlier: true,
       });
       const history = { ...rest, points: decodeHistory(data) };
       if (!cancelled && history.status === "ok") {
