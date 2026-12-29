@@ -12,6 +12,7 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { authComponent } from "./auth";
 import {
+  calendar,
   confirmationSchema,
   exportSchema,
   identitySchema,
@@ -19,7 +20,11 @@ import {
   LIMITS,
   type TaskyExport,
 } from "../packages/home-feed/src/index";
-import { projectHomepage } from "./lib/homepageProjection";
+import {
+  projectHomepage,
+  readHomepageSource,
+  type HomepageSource,
+} from "./lib/homepageProjection";
 import { collectHomepagePortfolio } from "./lib/homepagePortfolio";
 import { projectLatestWidgets } from "./widgetData";
 import { syncPortfolioForUser } from "./portfolio";
@@ -138,9 +143,12 @@ export const prepare = internalAction({
   handler: async (ctx, { id }) => {
     const row = await ctx.runQuery(internal.homepage.pending, { id });
     if (!row?.enabled || row.nextRunAt > Date.now()) return;
-    const portfolioSnapshot = row.pendingBody
-      ? undefined
-      : JSON.stringify(
+    // A payload already frozen only has to be delivered again.
+    if (row.pendingBody) {
+      await ctx.runMutation(internal.homepage.freeze, { id });
+      return;
+    }
+    const portfolioSnapshot = JSON.stringify(
           await collectHomepagePortfolio(
             ctx,
             row.userId,
@@ -148,7 +156,25 @@ export const prepare = internalAction({
               undefined,
           ),
         );
-    await ctx.runMutation(internal.homepage.freeze, { id, portfolioSnapshot });
+    // Read last, so the slower portfolio collection does not age it.
+    const { timezone } = row;
+    const now = Date.now();
+    const source: HomepageSource = await ctx.runQuery(
+      internal.homepage.source,
+      {
+        userId: row.userId,
+        timezone,
+        dayStart: calendar(now, timezone).day.startAt,
+      },
+    );
+    await ctx.runMutation(internal.homepage.freeze, {
+      id,
+      portfolioSnapshot,
+      tasky: {
+        timezone,
+        payload: JSON.stringify(projectHomepage(source, timezone, now)),
+      },
+    });
   },
 });
 
@@ -199,17 +225,43 @@ export const previousPortfolio = internalQuery({
     null,
 });
 
+/**
+ * What an export says about tasks, signals and scorecards. This is a query,
+ * apart from `freeze`, because only queries are cached: most runs find nothing
+ * changed and need no database reads for it.
+ */
+export const source = internalQuery({
+  args: { userId: v.string(), timezone: v.string(), dayStart: v.number() },
+  handler: (ctx, args): Promise<HomepageSource> =>
+    readHomepageSource(ctx, args.userId, args.timezone, args.dayStart),
+});
+
 export const freeze = internalMutation({
   args: {
     id: v.id("homepageEnrollments"),
     portfolioSnapshot: v.optional(v.string()),
+    tasky: v.optional(v.object({ timezone: v.string(), payload: v.string() })),
   },
-  handler: async (ctx, { id, portfolioSnapshot }) => {
+  handler: async (ctx, { id, portfolioSnapshot, tasky }) => {
     const row = await ctx.db.get(id);
     if (!row?.enabled || row.nextRunAt > Date.now()) return;
     if (!row.pendingBody) {
       const now = Date.now();
-      const payload = await projectHomepage(ctx, row.userId, row.timezone, now);
+      // Read here only if the caller's projection is missing or was made for a
+      // timezone the user has since left.
+      const payload =
+        tasky?.timezone === row.timezone
+          ? JSON.parse(tasky.payload)
+          : projectHomepage(
+              await readHomepageSource(
+                ctx,
+                row.userId,
+                row.timezone,
+                calendar(now, row.timezone).day.startAt,
+              ),
+              row.timezone,
+              now,
+            );
       const widgets = await projectLatestWidgets(ctx, row.userId, now);
       const sourceRevision = row.revision + 1;
       const exportId = `${row.userId}-${sourceRevision}`;
@@ -277,13 +329,17 @@ export const freeze = internalMutation({
     await ctx.scheduler.runAfter(0, internal.homepage.deliver, { id });
   },
 });
+// Every export schedules the next one itself. This only recovers runs that
+// were lost, so it leaves a run that is due but still collecting alone rather
+// than starting the same work twice.
+const DISPATCH_GRACE_MS = 3 * 60_000;
 export const dispatch = internalMutation({
   args: {},
   handler: async (ctx) => {
     const rows = await ctx.db
       .query("homepageEnrollments")
       .withIndex("by_enabled_next_run", (q) =>
-        q.eq("enabled", true).lte("nextRunAt", Date.now()),
+        q.eq("enabled", true).lte("nextRunAt", Date.now() - DISPATCH_GRACE_MS),
       )
       .take(25);
     for (const row of rows)

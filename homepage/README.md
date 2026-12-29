@@ -40,7 +40,13 @@ Tasky exports every **10 minutes** after a successful delivery. The first export
 runs immediately after enrollment. `HOMEPAGE_EXPORT_INTERVAL_MS` controls that
 success interval in Convex; `600000` is ten minutes. Delivery failures have a
 separate retry backoff, and a one-minute recovery cron picks up overdue jobs.
-That cron does not export every user's data every minute.
+That cron does not export every user's data every minute, and leaves a run alone
+until it is three minutes overdue.
+
+Each run reads tasks, signals and scorecards through the `homepage.source`
+query, whose arguments only change with the local day. Convex can then serve it
+from its query cache until something changes. Passing it the current time would
+make every run read the database again.
 
 Each export includes task/inbox counts, up to 3 attention signals plus signals
 logged today (12 total), and 8 top-level scorecards. Task and capture details

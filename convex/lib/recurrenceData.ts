@@ -1,3 +1,4 @@
+import type { Infer } from "convex/values";
 import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import {
@@ -7,6 +8,7 @@ import {
   validateTimezone,
 } from "./recurrence";
 import type { ActivityPeriodProgress } from "./signalStatus";
+import type { activityTarget } from "../schema";
 
 type DatabaseCtx = QueryCtx | MutationCtx;
 const MAX_ENTRIES_PER_WINDOW = 1000;
@@ -35,8 +37,27 @@ export async function resolveUserTimezone(
   }
 }
 
+/** The calendar window an activity target counts completions in. */
+export function activityWindow(
+  target: Extract<
+    Infer<typeof activityTarget>,
+    { type: "period" | "schedule" }
+  >,
+  now: number,
+  timezone: string,
+) {
+  return calendarWindow(
+    target.type === "period"
+      ? legacyCalendarSchedule(target.period)
+      : target.schedule,
+    target.targetCount,
+    now,
+    timezone,
+  );
+}
+
 export async function getActivityPeriodProgress(
-  ctx: DatabaseCtx,
+  ctx: Pick<DatabaseCtx, "db">,
   signal: Doc<"signals">,
   now: number,
   timezone: string,
@@ -48,11 +69,7 @@ export async function getActivityPeriodProgress(
   if (target?.type !== "period" && target?.type !== "schedule") {
     return undefined;
   }
-  const schedule =
-    target.type === "period"
-      ? legacyCalendarSchedule(target.period)
-      : target.schedule;
-  const window = calendarWindow(schedule, target.targetCount, now, timezone);
+  const window = activityWindow(target, now, timezone);
   const entries = await ctx.db
     .query("signalEntries")
     .withIndex("by_signal_effective_at", (q) =>
