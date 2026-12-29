@@ -3,13 +3,28 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import schema from "./schema";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
+import type { QueryCtx } from "./_generated/server";
 import { modules } from "./test.setup";
-import { projectHomepage } from "./lib/homepageProjection";
+import { projectHomepage, readHomepageSource } from "./lib/homepageProjection";
 import { homepageHeaders } from "./lib/homepageTransport";
 import { handleHomepageService } from "./homepage";
 import { calendar } from "../packages/home-feed/src/index";
 
 afterEach(() => vi.unstubAllEnvs());
+
+async function project(
+  ctx: Pick<QueryCtx, "db">,
+  userId: string,
+  timezone: string,
+  now: number,
+) {
+  const dayStart = calendar(now, timezone).day.startAt;
+  return projectHomepage(
+    await readHomepageSource(ctx, userId, timezone, dayStart),
+    timezone,
+    now,
+  );
+}
 
 describe("homepage projection and durable outbox", () => {
   it("exports only the requested user's counts and today's task details", async () => {
@@ -79,12 +94,7 @@ describe("homepage projection and durable outbox", () => {
       });
     });
     const result = await t.run((ctx) =>
-      projectHomepage(
-        ctx,
-        "a",
-        "America/New_York",
-        Date.parse("2026-09-16T02:00:00Z"),
-      ),
+      project(ctx, "a", "America/New_York", Date.parse("2026-09-16T02:00:00Z")),
     );
     expect(result.tasks).toMatchObject([
       {
@@ -330,7 +340,7 @@ describe("homepage projection and durable outbox", () => {
       });
     });
     const result = await t.run((ctx) =>
-      projectHomepage(ctx, "a", "UTC", Date.now()),
+      project(ctx, "a", "UTC", Date.now()),
     );
     expect(result.truncated).toBe(true);
     expect(result.tasks).toEqual([]);
@@ -361,7 +371,7 @@ describe("homepage projection and durable outbox", () => {
       }
     });
     const result = await t.run((ctx) =>
-      projectHomepage(ctx, "a", "America/New_York", now),
+      project(ctx, "a", "America/New_York", now),
     );
     expect(result.signals.map((signal) => signal.name)).toEqual(["Due signal"]);
   });
@@ -427,7 +437,7 @@ describe("homepage projection and durable outbox", () => {
     });
 
     const result = await t.run((ctx) =>
-      projectHomepage(ctx, "a", "America/New_York", now),
+      project(ctx, "a", "America/New_York", now),
     );
 
     expect(result.scorecards).toEqual([
@@ -481,12 +491,144 @@ describe("homepage projection and durable outbox", () => {
     });
 
     const result = await t.run((ctx) =>
-      projectHomepage(ctx, "a", "America/New_York", now),
+      project(ctx, "a", "America/New_York", now),
     );
 
     expect(result.doneYesterday).toEqual([
       expect.objectContaining({ name: "Run", labels: ["Health"] }),
     ]);
+  });
+  it("reads the same source all day and still tracks deadlines by the hour", async () => {
+    const t = convexTest(schema, modules);
+    const timezone = "America/New_York";
+    const morning = Date.parse("2026-09-16T12:00:00Z");
+    const night = Date.parse("2026-09-17T03:30:00Z");
+    await t.run(async (ctx) => {
+      const base = { userId: "a", tagIds: [], createdAt: 0, updatedAt: 0 };
+      await ctx.db.insert("signals", {
+        ...base,
+        name: "Stretch",
+        model: {
+          kind: "activity",
+          target: { type: "recency", dueAfterMs: 12 * 3600_000 },
+          lastOccurredAt: morning,
+        },
+      });
+      const daily = await ctx.db.insert("signals", {
+        ...base,
+        name: "Read",
+        model: {
+          kind: "activity",
+          target: { type: "period", period: "day", targetCount: 2 },
+        },
+      });
+      await ctx.db.insert("signalEntries", {
+        userId: "a",
+        signalId: daily,
+        effectiveAt: morning,
+        recordedAt: morning,
+        source: "mobile",
+        idempotencyKey: "read-1",
+        operation: { type: "activity.occurred" },
+      });
+    });
+    const args = (now: number) => ({
+      userId: "a",
+      timezone,
+      dayStart: calendar(now, timezone).day.startAt,
+    });
+    expect(args(night)).toEqual(args(morning));
+    const source = await t.query(internal.homepage.source, args(morning));
+    const names = (now: number) =>
+      projectHomepage(source, timezone, now).signals.map(({ name }) => name);
+    expect(names(morning)).not.toContain("Stretch");
+    expect(names(night)).toContain("Stretch");
+    expect(source.signals[1].progress?.completedCount).toBe(1);
+  });
+  it("prepares an export from the cached source and confirms it when unchanged", async () => {
+    const t = convexTest(schema, modules);
+    const id = await t.run(async (ctx) => {
+      await ctx.db.insert("tasks", {
+        userId: "a",
+        content: "Task",
+        tagIds: [],
+        status: "not_started",
+        priority: "high",
+      });
+      return await ctx.db.insert("homepageEnrollments", {
+        userId: "a",
+        timezone: "UTC",
+        enabled: true,
+        revision: 0,
+        nextRunAt: 0,
+        attempt: 0,
+      });
+    });
+    await t.action(internal.homepage.prepare, { id });
+    const first = await t.query(internal.homepage.pending, { id });
+    expect(JSON.parse(first!.pendingBody!).payload.counts.active).toBe(1);
+    await t.mutation(internal.homepage.deliveryResult, {
+      id,
+      exportId: first!.pendingExportId!,
+      ok: true,
+      permanent: false,
+      revisionConflict: false,
+    });
+    await t.run((ctx) => ctx.db.patch(id, { nextRunAt: 0 }));
+    await t.action(internal.homepage.prepare, { id });
+    const unchanged = await t.query(internal.homepage.pending, { id });
+    expect(unchanged!.revision).toBe(1);
+    expect(unchanged!.pendingBody).toBeUndefined();
+    expect(unchanged!.nextRunAt).toBeGreaterThan(Date.now());
+  });
+  it("re-reads when the timezone changed after the projection", async () => {
+    const t = convexTest(schema, modules);
+    const id = await t.run((ctx) =>
+      ctx.db.insert("homepageEnrollments", {
+        userId: "a",
+        timezone: "UTC",
+        enabled: true,
+        revision: 0,
+        nextRunAt: 0,
+        attempt: 0,
+      }),
+    );
+    await t.mutation(internal.homepage.freeze, {
+      id,
+      tasky: { timezone: "Asia/Tokyo", payload: "{}" },
+    });
+    const row = await t.query(internal.homepage.pending, { id });
+    expect(JSON.parse(row!.pendingBody!).payload.localDate).toBe(
+      calendar(Date.now(), "UTC").localDate,
+    );
+  });
+  it("leaves a run that has only just come due to its own schedule", async () => {
+    vi.useFakeTimers();
+    try {
+      const t = convexTest(schema, modules);
+      const now = Date.now();
+      await t.run(async (ctx) => {
+        for (const [userId, late] of [
+          ["a", 60_000],
+          ["b", 10 * 60_000],
+        ] as const)
+          await ctx.db.insert("homepageEnrollments", {
+            userId,
+            timezone: "UTC",
+            enabled: true,
+            revision: 0,
+            nextRunAt: now - late,
+            attempt: 0,
+          });
+      });
+      await t.mutation(internal.homepage.dispatch, {});
+      const scheduled = await t.run((ctx) =>
+        ctx.db.system.query("_scheduled_functions").collect(),
+      );
+      expect(scheduled).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
   it("uses local calendar boundaries across daylight-saving changes", () => {
     const spring = calendar(
@@ -515,7 +657,7 @@ describe("homepage projection and durable outbox", () => {
         });
     });
     const result = await t.run((ctx) =>
-      projectHomepage(ctx, "a", "UTC", Date.now()),
+      project(ctx, "a", "UTC", Date.now()),
     );
     expect(result.tasks).toEqual([]);
     expect(result.counts.active).toBe(2);

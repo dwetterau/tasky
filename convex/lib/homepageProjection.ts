@@ -1,4 +1,4 @@
-import type { MutationCtx } from "../_generated/server";
+import type { QueryCtx } from "../_generated/server";
 import {
   calendar,
   LIMITS,
@@ -14,8 +14,9 @@ import {
   withScorecardAttention,
   type ScorecardEvaluation,
 } from "./scorecardStatus";
-import { getActivityPeriodProgress } from "./recurrenceData";
+import { activityWindow, getActivityPeriodProgress } from "./recurrenceData";
 import { calendarProgress, calendarWindow } from "./recurrence";
+import type { ActivityPeriodProgress } from "./signalStatus";
 
 const statuses = [
   "not_started",
@@ -24,14 +25,23 @@ const statuses = [
   "blocked",
 ] as const;
 
-/** One mutation snapshot, bounded indexed reads, no public/user-provided auth context. */
-export async function projectHomepage(
-  ctx: MutationCtx,
+export type HomepageSource = Awaited<ReturnType<typeof readHomepageSource>>;
+
+/**
+ * Everything the projection needs from the database: bounded indexed reads,
+ * no public/user-provided auth context.
+ *
+ * `dayStart` is the start of the user's local day, not the current time. The
+ * result then depends only on arguments that hold still all day, so Convex can
+ * answer repeated exports from its query cache until a document changes.
+ */
+export async function readHomepageSource(
+  ctx: Pick<QueryCtx, "db">,
   userId: string,
   timezone: string,
-  now: number,
-): Promise<TaskyPayload> {
-  const dates = calendar(now, timezone);
+  dayStart: number,
+) {
+  const dates = calendar(dayStart, timezone);
   const yesterday = calendar(dates.day.startAt - 1, timezone);
   const [
     taskGroups,
@@ -93,7 +103,7 @@ export async function projectHomepage(
         )
         .take(201),
     ]);
-  let truncated =
+  const truncated =
     taskGroups.some((group) => group.length > 200) ||
     dueTaskGroups.some((group) => group.length > 200) ||
     captures.length > 200 ||
@@ -107,27 +117,123 @@ export async function projectHomepage(
       dueDate: localDateSchema.safeParse(task.dueDate).data,
     }));
   const dueTasks = dueTaskGroups.flatMap((group) => group.slice(0, 200));
-  const evaluated = await Promise.all(
+  const readSignals = await Promise.all(
     signals.slice(0, 60).map(async (signal) => {
+      // Schedule windows are whole local days, so the window at the start of
+      // the day is the window all day. Only its deadlines depend on the time.
       const progress = await getActivityPeriodProgress(
         ctx,
         signal,
-        now,
+        dayStart,
         timezone,
       );
-      const evaluation = evaluateSignal(
-        signal.model,
-        now,
-        SIGNAL_SOON_WINDOW_MS,
-        progress,
-      );
       return {
-        signal,
-        evaluation,
-        count: progress?.completedCount ?? (evaluation.isComplete ? 1 : 0),
+        _id: signal._id,
+        name: signal.name,
+        tagIds: signal.tagIds.slice(0, 3),
+        model: signal.model,
+        progress,
       };
     }),
   );
+  const tagIds = [...new Set(readSignals.flatMap((signal) => signal.tagIds))];
+  const tags = await Promise.all(tagIds.map((id) => ctx.db.get(id)));
+  return {
+    truncated,
+    dueTasks: dueTasks
+      .sort(
+        (a, b) =>
+          ({ urgent: 0, high: 1, medium: 2, low: 3, triage: 4 })[a.priority] -
+            ({ urgent: 0, high: 1, medium: 2, low: 3, triage: 4 })[b.priority] ||
+          a.content.localeCompare(b.content),
+      )
+      .slice(0, LIMITS.tasks)
+      .map((task) => ({
+        id: task._id,
+        title: summary(task.content),
+        status: task.status,
+        priority: task.priority,
+        dueDate: dates.localDate,
+        due: "today" as const,
+        labels: [],
+      })),
+    counts: {
+      active: activeTasks.length,
+      overdue: activeTasks.filter(
+        (task) => task.dueDate && task.dueDate < dates.localDate,
+      ).length,
+      dueToday: dueTasks.length,
+      captures: Math.min(200, captures.length),
+    },
+    signals: readSignals,
+    scorecards: scorecards.map((card) => ({
+      _id: card._id,
+      name: card.name,
+      members: card.members,
+      optionalQuota: card.optionalQuota,
+      targetCount: card.targetCount,
+      schedule: card.schedule,
+    })),
+    completedYesterdayIds: [
+      ...new Set(
+        yesterdayEntries
+          .slice(0, 200)
+          .filter((entry) => entry.operation.type === "activity.occurred")
+          .map((entry) => String(entry.signalId)),
+      ),
+    ],
+    tagNames: tags.flatMap((tag) =>
+      tag?.userId === userId
+        ? [{ id: tag._id, name: summary(tag.name, 60) }]
+        : [],
+    ),
+  };
+}
+
+/** Period progress as of `now`, from the completions already counted. */
+function progressAt(
+  signal: HomepageSource["signals"][number],
+  now: number,
+  timezone: string,
+): ActivityPeriodProgress | undefined {
+  const target =
+    signal.model.kind === "activity" ? signal.model.target : undefined;
+  if (
+    !signal.progress ||
+    (target?.type !== "period" && target?.type !== "schedule")
+  )
+    return undefined;
+  return calendarProgress(
+    activityWindow(target, now, timezone),
+    signal.progress.completedCount,
+    target.targetCount,
+    now,
+  );
+}
+
+/** Evaluates what was read against the current time. Reads nothing itself. */
+export function projectHomepage(
+  source: HomepageSource,
+  timezone: string,
+  now: number,
+): TaskyPayload {
+  const dates = calendar(now, timezone);
+  const { signals, scorecards } = source;
+  let truncated = source.truncated;
+  const evaluated = signals.map((signal) => {
+    const progress = progressAt(signal, now, timezone);
+    const evaluation = evaluateSignal(
+      signal.model,
+      now,
+      SIGNAL_SOON_WINDOW_MS,
+      progress,
+    );
+    return {
+      signal,
+      evaluation,
+      count: progress?.completedCount ?? (evaluation.isComplete ? 1 : 0),
+    };
+  });
   const signalMap = new Map(
     evaluated.map((item) => [String(item.signal._id), item]),
   );
@@ -236,12 +342,7 @@ export async function projectHomepage(
         a.signal.name.localeCompare(b.signal.name),
     )
     .slice(0, 3);
-  const completedYesterdayIds = new Set(
-    yesterdayEntries
-      .slice(0, 200)
-      .filter((entry) => entry.operation.type === "activity.occurred")
-      .map((entry) => String(entry.signalId)),
-  );
+  const completedYesterdayIds = new Set(source.completedYesterdayIds);
   const doneYesterday = evaluated
     .filter(
       ({ signal }) =>
@@ -250,38 +351,12 @@ export async function projectHomepage(
     )
     .sort((a, b) => a.signal.name.localeCompare(b.signal.name))
     .slice(0, LIMITS.signals);
-  const tagIds = [
-    ...new Set(
-      [...dueSignals, ...doneYesterday].flatMap(({ signal }) =>
-        signal.tagIds.slice(0, 3),
-      ),
-    ),
-  ];
-  const tags = await Promise.all(tagIds.map((id) => ctx.db.get(id)));
   const tagNames = new Map(
-    tags.flatMap((tag) =>
-      tag?.userId === userId ? [[tag._id, summary(tag.name, 60)] as const] : [],
-    ),
+    source.tagNames.map((tag) => [tag.id, tag.name] as const),
   );
   return taskyPayloadSchema.parse({
     localDate: dates.localDate,
-    tasks: dueTasks
-      .sort(
-        (a, b) =>
-          ({ urgent: 0, high: 1, medium: 2, low: 3, triage: 4 })[a.priority] -
-            ({ urgent: 0, high: 1, medium: 2, low: 3, triage: 4 })[b.priority] ||
-          a.content.localeCompare(b.content),
-      )
-      .slice(0, LIMITS.tasks)
-      .map((task) => ({
-        id: task._id,
-        title: summary(task.content),
-        status: task.status,
-        priority: task.priority,
-        dueDate: dates.localDate,
-        due: "today" as const,
-        labels: [],
-      })),
+    tasks: source.dueTasks,
     captures: [],
     signals: dueSignals.map(({ signal, evaluation }) => ({
       id: signal._id,
@@ -319,14 +394,7 @@ export async function projectHomepage(
         count: card.count,
         ...(card.target ? { target: card.target } : {}),
       })),
-    counts: {
-      active: activeTasks.length,
-      overdue: activeTasks.filter(
-        (task) => task.dueDate && task.dueDate < dates.localDate,
-      ).length,
-      dueToday: dueTasks.length,
-      captures: Math.min(200, captures.length),
-    },
+    counts: source.counts,
     truncated,
   });
 }
