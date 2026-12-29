@@ -58,8 +58,9 @@ Airtable stays the source of truth, but loads are served from Convex:
   snapshot (`convex/lib/dailyCloses.ts`). Those days are over, so each ticker is
   fetched once, from Alpaca or else Yahoo.
 - The web page asks for history only when the chosen chart and range use it,
-  and keeps what it has loaded while moving between portfolios. The phone
-  loads a portfolio when it is opened.
+  and keeps what it has loaded while moving between portfolios. An open tab
+  loads again only when the user comes back to it and the data is old. The
+  phone loads a portfolio when it is opened.
 
 When the archive is missing or in an older format, the first load starts a
 rebuild in the background and reads from Airtable until that finishes, so

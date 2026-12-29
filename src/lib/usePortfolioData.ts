@@ -39,10 +39,23 @@ export function clearPortfolioData() {
   histories.clear();
 }
 
+/** Counts how often the user has come back to this tab. */
+function useReturnCount(): number {
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    const onVisibility = () => {
+      if (!document.hidden) setCount((current) => current + 1);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+  return count;
+}
+
 /**
  * The selected portfolios' positions. Whatever was last known is shown at
  * once, from this page or else from the server's cache, and replaced when
- * something newer arrives.
+ * something newer arrives. Coming back to the tab loads again if they are old.
  */
 export function usePortfolioSnapshot(
   scope: PortfolioScope | null,
@@ -51,6 +64,7 @@ export function usePortfolioSnapshot(
   refreshVersion: number,
 ) {
   const getSnapshot = useAction(api.portfolio.getSnapshot);
+  const returnCount = useReturnCount();
   const [snapshot, setSnapshot] = useState<PortfolioSnapshot | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -114,7 +128,7 @@ export function usePortfolioSnapshot(
     return () => {
       cancelled = true;
     };
-  }, [getSnapshot, refreshVersion, scope, scopeKey]);
+  }, [getSnapshot, refreshVersion, returnCount, scope, scopeKey]);
 
   return { snapshot, isLoading, error };
 }
@@ -122,7 +136,8 @@ export function usePortfolioSnapshot(
 /**
  * Snapshot history reaching back to `startDate` ("" for all of it), or null
  * until it has loaded. Loads nothing while `enabled` is false. A shorter
- * history of the same portfolios is returned until a longer one arrives.
+ * history is not returned in the meantime, because a period measured from its
+ * first day would look like a real result.
  */
 export function usePortfolioHistory(
   scope: PortfolioScope | null,
@@ -134,8 +149,10 @@ export function usePortfolioHistory(
   const getHistory = useAction(api.portfolio.getCompactHistory);
   const [result, setResult] = useState<{
     scopeKey: string;
+    startDate: string;
     history: PortfolioHistory;
   } | null>(null);
+  const returnCount = useReturnCount();
 
   useEffect(() => {
     if (!scope || !enabled) return;
@@ -159,29 +176,45 @@ export function usePortfolioHistory(
       }
       return history;
     };
+    const show = (history: PortfolioHistory) => {
+      if (cancelled) return;
+      setResult((shown) =>
+        // An older history is more use than an error.
+        history.status !== "ok" &&
+        shown?.history.status === "ok" &&
+        shown.scopeKey === scopeKey &&
+        shown.startDate <= startDate
+          ? shown
+          : { scopeKey, startDate, history },
+      );
+    };
     void load()
-      .then((history) => {
-        if (!cancelled) setResult({ scopeKey, history });
-      })
-      .catch((loadError: unknown) => {
-        if (cancelled) return;
-        setResult({
-          scopeKey,
-          history: {
-            status: "airtable_error",
-            message:
-              loadError instanceof Error
-                ? loadError.message
-                : "Snapshot history is unavailable.",
-            startDate: null,
-            points: [],
-          },
-        });
-      });
+      .then(show)
+      .catch((loadError: unknown) =>
+        show({
+          status: "airtable_error",
+          message:
+            loadError instanceof Error
+              ? loadError.message
+              : "Snapshot history is unavailable.",
+          startDate: null,
+          points: [],
+        }),
+      );
     return () => {
       cancelled = true;
     };
-  }, [enabled, getHistory, refreshVersion, scope, scopeKey, startDate]);
+  }, [
+    enabled,
+    getHistory,
+    refreshVersion,
+    returnCount,
+    scope,
+    scopeKey,
+    startDate,
+  ]);
 
-  return result?.scopeKey === scopeKey ? result.history : null;
+  return result?.scopeKey === scopeKey && result.startDate <= startDate
+    ? result.history
+    : null;
 }
