@@ -10,6 +10,10 @@ import {
   View,
 } from "react-native";
 import {
+  attributeSinceBaseline,
+  holdingKey,
+} from "tasky-convex/lib/portfolioAttribution";
+import {
   layoutTreemap,
   portfolioReturnColor,
   PORTFOLIO_RETURN_COLORS,
@@ -50,7 +54,8 @@ type HistoryPoint = {
 type MapEntry = {
   holding: MapHolding;
   returnPercent: number | null;
-  returnAmount: number | null;
+  /** Change in the position's value, including shares bought or sold. */
+  valueChange: number | null;
   perShareChange: number | null;
   allocation: number | null;
   allocationChange: number | null;
@@ -101,7 +106,11 @@ function formatPercent(value: number | null): string {
 function formatCompactSignedCurrency(value: number): string {
   const absoluteValue = Math.abs(value);
   const maximumFractionDigits =
-    absoluteValue < 10 ? 2 : absoluteValue < 100 ? 1 : 0;
+    absoluteValue >= 1_000_000 || absoluteValue < 10
+      ? 2
+      : absoluteValue < 100
+        ? 1
+        : 0;
   const formatted = new Intl.NumberFormat("en-US", {
     style: "currency",
     currency: "USD",
@@ -174,10 +183,31 @@ export function PortfolioMap({
     const latestDate =
       latestPriceDate ?? historyPoints[historyPoints.length - 1]!.date;
     const targetDate = shiftDate(latestDate, horizon);
+    // When the period starts before the first snapshot, measure from the
+    // earliest one rather than silently falling back to cost basis.
     return (
-      historyPoints.filter((point) => point.date <= targetDate).at(-1) ?? null
+      historyPoints.filter((point) => point.date <= targetDate).at(-1) ??
+      historyPoints[0]!
     );
   }, [historyPoints, horizon, latestPriceDate]);
+
+  // How the value itself moved over the period, sales and purchases included.
+  // Returns below follow price alone, so the two differ once shares change.
+  const attribution = useMemo(
+    () =>
+      baselinePoint
+        ? attributeSinceBaseline(
+            historyPoints,
+            baselinePoint.date,
+            holdings.map((holding) => ({
+              ticker: holding.ticker,
+              quantity: holding.shares,
+              value: holding.currentValue,
+            })),
+          )
+        : null,
+    [baselinePoint, historyPoints, holdings],
+  );
 
   const returns = useMemo(() => {
     const baselineByTicker = new Map(
@@ -247,33 +277,46 @@ export function PortfolioMap({
   }, [baselinePoint, holdings, horizon]);
 
   const entries = useMemo<MapEntry[]>(() => {
-    const startTotalValue =
-      totalValue -
-      returns.reduce((sum, entry) => sum + (entry.returnAmount ?? 0), 0);
+    const attributionByKey = new Map(
+      attribution?.holdings.map((entry) => [entry.key, entry]) ?? [],
+    );
+    const hasPeriod = horizon !== "1d" && horizon !== "total";
+    const startTotalValue = attribution
+      ? attribution.total.startValue
+      : totalValue -
+        returns.reduce((sum, entry) => sum + (entry.returnAmount ?? 0), 0);
     return returns.map(({ holding, returnPercent, returnAmount }) => {
       const allocation =
         totalValue > 0 ? (holding.currentValue / totalValue) * 100 : null;
+      const change = attributionByKey.get(holdingKey(holding.ticker));
+      const valueChange = change
+        ? change.endValue - change.startValue
+        : hasPeriod
+          ? null
+          : returnAmount;
       const startAllocation =
         startTotalValue > 0
-          ? ((holding.currentValue - (returnAmount ?? 0)) / startTotalValue) *
+          ? ((holding.currentValue - (valueChange ?? 0)) / startTotalValue) *
             100
           : null;
       return {
         holding,
         returnPercent,
-        returnAmount,
+        valueChange,
         perShareChange:
           holding.ticker && holding.shares > 0 && returnAmount !== null
             ? returnAmount / holding.shares
             : null,
         allocation,
         allocationChange:
-          allocation !== null && startAllocation !== null
+          allocation !== null &&
+          startAllocation !== null &&
+          valueChange !== null
             ? allocation - startAllocation
             : null,
       };
     });
-  }, [returns, totalValue]);
+  }, [attribution, horizon, returns, totalValue]);
 
   const layout = useMemo(
     () =>
@@ -365,9 +408,9 @@ export function PortfolioMap({
           const returnLabel = formatPercent(item.returnPercent);
           const plainValueLabel = formatCurrency(item.holding.currentValue);
           const valueWithChangeLabel =
-            item.returnAmount === null
+            item.valueChange === null
               ? plainValueLabel
-              : `${plainValueLabel} (${formatCompactSignedCurrency(item.returnAmount)})`;
+              : `${plainValueLabel} (${formatCompactSignedCurrency(item.valueChange)})`;
           const showTicker =
             width >= Math.max(42, ticker.length * 8 + 14) && height >= 24;
           const showReturn =
@@ -462,11 +505,11 @@ export function PortfolioMap({
               label="Value"
               value={formatCurrency(selectedEntry.holding.currentValue)}
               change={
-                selectedEntry.returnAmount === null
+                selectedEntry.valueChange === null
                   ? null
-                  : formatSignedCurrency(selectedEntry.returnAmount)
+                  : formatSignedCurrency(selectedEntry.valueChange)
               }
-              changeColor={tone(selectedEntry.returnAmount ?? 0)}
+              changeColor={tone(selectedEntry.valueChange ?? 0)}
             />
             <Detail
               label="Per share"
