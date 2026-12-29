@@ -83,10 +83,13 @@ export function useElementSize<T extends HTMLElement>() {
 
 export function ReturnBars({
   data,
+  overallReturn,
   hoveredId,
   onHover,
 }: {
   data: ChartDatum[];
+  /** The whole portfolio's return, drawn across the bars. */
+  overallReturn: number | null;
   hoveredId: string | null;
   onHover: (id: string | null) => void;
 }) {
@@ -106,8 +109,8 @@ export function ReturnBars({
         a.ticker.localeCompare(b.ticker),
     );
     const returns = sorted.map((datum) => datum.returnPercent ?? 0);
-    const rawMin = Math.min(0, ...returns);
-    const rawMax = Math.max(0, ...returns);
+    const rawMin = Math.min(0, ...returns, overallReturn ?? 0);
+    const rawMax = Math.max(0, ...returns, overallReturn ?? 0);
     const padding = (rawMax - rawMin) * 0.12 || 1;
     const domainMin = rawMin < 0 ? rawMin - padding : 0;
     const domainMax = rawMax > 0 ? rawMax + padding : 0;
@@ -116,14 +119,6 @@ export function ReturnBars({
     const yFor = (percent: number) =>
       BAR_MARGIN.top +
       ((domain[1]! - percent) / (domain[1]! - domain[0]!)) * plotHeight;
-
-    const averageReturn =
-      totalValue > 0
-        ? data.reduce(
-            (sum, datum) => sum + datum.value * (datum.returnPercent ?? 0),
-            0,
-          ) / totalValue
-        : 0;
 
     const widths = barWidths(
       sorted.map((datum) => datum.value),
@@ -176,8 +171,7 @@ export function ReturnBars({
       plotHeight,
       bars,
       zeroY: yFor(0),
-      averageReturn,
-      averageY: yFor(averageReturn),
+      overallY: yFor(overallReturn ?? 0),
       weightTicks: WEIGHT_TICKS.map((share) => ({
         share,
         x: xForShare(share),
@@ -187,7 +181,7 @@ export function ReturnBars({
         y: yFor(tick),
       })),
     };
-  }, [data, height, width]);
+  }, [data, height, overallReturn, width]);
 
   return (
     <div ref={containerRef} className="h-full w-full">
@@ -286,33 +280,35 @@ export function ReturnBars({
             strokeWidth={1}
             pointerEvents="none"
           />
+          {overallReturn === null ? null : (
           <g pointerEvents="none">
             <line
               x1={BAR_MARGIN.left}
               x2={BAR_MARGIN.left + layout.plotWidth}
-              y1={layout.averageY}
-              y2={layout.averageY}
+              y1={layout.overallY}
+              y2={layout.overallY}
               stroke="var(--foreground)"
               strokeWidth={1.5}
               strokeDasharray="6 4"
             />
-            {/* Bars sort ascending, so the leftmost never rises above the average and the rightmost never drops below it. */}
+            {/* Bars sort ascending, so the label sits over the lowest or under the highest. */}
             <text
               x={
-                layout.averageReturn >= 0
+                overallReturn >= 0
                   ? BAR_MARGIN.left + 6
                   : BAR_MARGIN.left + layout.plotWidth - 6
               }
-              y={layout.averageY + (layout.averageReturn >= 0 ? -6 : 6)}
-              textAnchor={layout.averageReturn >= 0 ? "start" : "end"}
-              dominantBaseline={layout.averageReturn >= 0 ? "auto" : "hanging"}
+              y={layout.overallY + (overallReturn >= 0 ? -6 : 6)}
+              textAnchor={overallReturn >= 0 ? "start" : "end"}
+              dominantBaseline={overallReturn >= 0 ? "auto" : "hanging"}
               fill="var(--foreground)"
               fontSize={11}
               fontWeight={700}
             >
-              {`Weighted avg ${layout.averageReturn >= 0 ? "+" : ""}${layout.averageReturn.toFixed(2)}%`}
+              {`Portfolio ${overallReturn >= 0 ? "+" : ""}${overallReturn.toFixed(2)}%`}
             </text>
           </g>
+          )}
         </svg>
       ) : null}
     </div>

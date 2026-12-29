@@ -136,7 +136,7 @@ const descriptors: McpToolDescriptor[] = [
   {
     name: "readPortfolioSnapshots",
     description:
-      "Read daily portfolio snapshots: total value and cost basis per day, and for each holding its share count, value and price. Each holding's change over the window is split into priceEffect (the price moved) and quantityEffect (shares were bought, sold or otherwise changed); the two sum to the change in value. Only days where every account has a snapshot are returned.",
+      "Read daily portfolio snapshots: total value and cost basis per day, and for each holding its share count, value and price. Each holding's change over the window is split into priceEffect (the price moved) and quantityEffect (shares were bought, sold or otherwise changed); together with firstRecordedValue they sum to the change in value. firstRecordedValue is value already owned in accounts whose snapshots begin during the window, so it is neither a gain nor a purchase. An account that skipped a day keeps its last known shares for it.",
     inputSchema,
     annotations: { readOnlyHint: true },
   },
@@ -226,6 +226,7 @@ export function buildPortfolioSnapshotsResult(
       endValue: cents(attribution.total.endValue),
       priceEffect: cents(attribution.total.priceEffect),
       quantityEffect: cents(attribution.total.quantityEffect),
+      firstRecordedValue: cents(attribution.total.recordedValue),
     },
     ...(detail === "totals"
       ? {}
@@ -243,6 +244,7 @@ export function buildPortfolioSnapshotsResult(
               endPrice: price(holding.endPrice),
               priceEffect: cents(holding.priceEffect),
               quantityEffect: cents(holding.quantityEffect),
+              firstRecordedValue: cents(holding.recordedValue),
             })),
         }),
     days: points.map((point) => ({

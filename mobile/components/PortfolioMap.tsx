@@ -10,9 +10,11 @@ import {
   View,
 } from "react-native";
 import {
-  attributeSinceBaseline,
-  holdingKey,
-} from "tasky-convex/lib/portfolioAttribution";
+  findBaseline,
+  isPeriod,
+  measurePerformance,
+  type Horizon,
+} from "tasky-convex/lib/portfolioPeriod";
 import {
   layoutTreemap,
   portfolioReturnColor,
@@ -27,8 +29,6 @@ import {
   tone,
 } from "@/lib/theme";
 
-type Horizon = "1d" | "1w" | "1m" | "3m" | "ytd" | "total";
-
 type MapHolding = {
   id: string;
   ticker: string;
@@ -38,6 +38,8 @@ type MapHolding = {
   currentValue: number;
   gainLoss: number;
   gainLossPercent: number;
+  costBasis: number;
+  costedFraction?: number;
   dayReturn?: number | null;
   dayReturnPercent?: number | null;
 };
@@ -49,16 +51,7 @@ type HistoryPoint = {
     quantity: number;
     value: number;
   }[];
-};
-
-type MapEntry = {
-  holding: MapHolding;
-  returnPercent: number | null;
-  /** Change in the position's value, including shares bought or sold. */
-  valueChange: number | null;
-  perShareChange: number | null;
-  allocation: number | null;
-  allocationChange: number | null;
+  untracked?: { ticker: string; quantity: number }[];
 };
 
 const HORIZONS: { value: Horizon; label: string }[] = [
@@ -137,21 +130,23 @@ function formatPointChange(value: number): string {
   return `${value >= 0 ? "+" : "-"}${Math.abs(value).toFixed(2)} pp`;
 }
 
-function shiftDate(
-  date: string,
-  horizon: Exclude<Horizon, "1d" | "total">,
-): string {
-  const shifted = new Date(`${date}T12:00:00.000Z`);
-  if (horizon === "1w") shifted.setUTCDate(shifted.getUTCDate() - 7);
-  if (horizon === "1m") shifted.setUTCMonth(shifted.getUTCMonth() - 1);
-  if (horizon === "3m") shifted.setUTCMonth(shifted.getUTCMonth() - 3);
-  if (horizon === "ytd") shifted.setUTCMonth(0, 1);
-  return shifted.toISOString().slice(0, 10);
+function formatShortDate(date: string): string {
+  return new Date(`${date}T12:00:00.000Z`).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function localToday(): string {
+  const now = new Date();
+  const month = String(now.getMonth() + 1).padStart(2, "0");
+  const day = String(now.getDate()).padStart(2, "0");
+  return `${now.getFullYear()}-${month}-${day}`;
 }
 
 export function PortfolioMap({
   holdings,
-  totalValue,
   latestPriceDate,
   historyPoints,
   isHistoryLoading,
@@ -159,7 +154,6 @@ export function PortfolioMap({
   viewToggle,
 }: {
   holdings: MapHolding[];
-  totalValue: number;
   latestPriceDate: string | null;
   historyPoints: HistoryPoint[];
   isHistoryLoading: boolean;
@@ -172,151 +166,18 @@ export function PortfolioMap({
   const mapHeight =
     mapWidth > 0 ? Math.max(400, Math.min(520, mapWidth * 1.25)) : 440;
 
-  const baselinePoint = useMemo(() => {
-    if (
-      horizon === "1d" ||
-      horizon === "total" ||
-      historyPoints.length === 0
-    ) {
-      return null;
-    }
-    const latestDate =
-      latestPriceDate ?? historyPoints[historyPoints.length - 1]!.date;
-    const targetDate = shiftDate(latestDate, horizon);
-    // When the period starts before the first snapshot, measure from the
-    // earliest one rather than silently falling back to cost basis.
-    return (
-      historyPoints.filter((point) => point.date <= targetDate).at(-1) ??
-      historyPoints[0]!
-    );
-  }, [historyPoints, horizon, latestPriceDate]);
-
-  // How the value itself moved over the period, sales and purchases included.
-  // Returns below follow price alone, so the two differ once shares change.
-  const attribution = useMemo(
+  const entries = useMemo(
     () =>
-      baselinePoint
-        ? attributeSinceBaseline(
-            historyPoints,
-            baselinePoint.date,
-            holdings.map((holding) => ({
-              ticker: holding.ticker,
-              quantity: holding.shares,
-              value: holding.currentValue,
-            })),
-          )
-        : null,
-    [baselinePoint, historyPoints, holdings],
+      measurePerformance({
+        holdings,
+        horizon,
+        points: historyPoints,
+        baselineDate:
+          findBaseline(historyPoints, horizon, latestPriceDate, localToday())
+            ?.date ?? null,
+      }).holdings,
+    [historyPoints, holdings, horizon, latestPriceDate],
   );
-
-  const returns = useMemo(() => {
-    const baselineByTicker = new Map(
-      baselinePoint?.holdings.map((holding) => [
-        holding.ticker.trim().toUpperCase(),
-        holding,
-      ]) ?? [],
-    );
-    return holdings
-      .filter((holding) => holding.currentValue > 0)
-      .map((holding) => {
-        let returnPercent: number | null;
-        let returnAmount: number | null;
-        if (horizon === "1d") {
-          if (
-            holding.dayReturnPercent != null &&
-            holding.dayReturn != null
-          ) {
-            returnPercent = holding.dayReturnPercent;
-            returnAmount = holding.dayReturn;
-          } else {
-            returnPercent = holding.gainLossPercent;
-            returnAmount = holding.gainLoss;
-          }
-        } else if (horizon === "total") {
-          returnPercent = holding.gainLossPercent;
-          returnAmount = holding.gainLoss;
-        } else if (!holding.ticker) {
-          returnPercent = 0;
-          returnAmount = 0;
-        } else {
-          const baseline = baselineByTicker.get(
-            holding.ticker.trim().toUpperCase(),
-          );
-          const currentPrice =
-            holding.currentPrice ??
-            (holding.shares > 0
-              ? holding.currentValue / holding.shares
-              : null);
-          const baselinePrice =
-            baseline && baseline.quantity > 0
-              ? baseline.value / baseline.quantity
-              : null;
-          if (
-            currentPrice !== null &&
-            baselinePrice !== null &&
-            baselinePrice > 0
-          ) {
-            // Apply the price move to today's shares so quantity changes are
-            // not themselves counted as return and dollars match the percent.
-            returnAmount =
-              (currentPrice - baselinePrice) * holding.shares;
-            returnPercent =
-              ((currentPrice - baselinePrice) / baselinePrice) * 100;
-          } else {
-            returnPercent = holding.gainLossPercent;
-            returnAmount = holding.gainLoss;
-          }
-        }
-        return { holding, returnPercent, returnAmount };
-      })
-      .sort(
-        (a, b) =>
-          b.holding.currentValue - a.holding.currentValue ||
-          a.holding.ticker.localeCompare(b.holding.ticker),
-      );
-  }, [baselinePoint, holdings, horizon]);
-
-  const entries = useMemo<MapEntry[]>(() => {
-    const attributionByKey = new Map(
-      attribution?.holdings.map((entry) => [entry.key, entry]) ?? [],
-    );
-    const hasPeriod = horizon !== "1d" && horizon !== "total";
-    const startTotalValue = attribution
-      ? attribution.total.startValue
-      : totalValue -
-        returns.reduce((sum, entry) => sum + (entry.returnAmount ?? 0), 0);
-    return returns.map(({ holding, returnPercent, returnAmount }) => {
-      const allocation =
-        totalValue > 0 ? (holding.currentValue / totalValue) * 100 : null;
-      const change = attributionByKey.get(holdingKey(holding.ticker));
-      const valueChange = change
-        ? change.endValue - change.startValue
-        : hasPeriod
-          ? null
-          : returnAmount;
-      const startAllocation =
-        startTotalValue > 0
-          ? ((holding.currentValue - (valueChange ?? 0)) / startTotalValue) *
-            100
-          : null;
-      return {
-        holding,
-        returnPercent,
-        valueChange,
-        perShareChange:
-          holding.ticker && holding.shares > 0 && returnAmount !== null
-            ? returnAmount / holding.shares
-            : null,
-        allocation,
-        allocationChange:
-          allocation !== null &&
-          startAllocation !== null &&
-          valueChange !== null
-            ? allocation - startAllocation
-            : null,
-      };
-    });
-  }, [attribution, horizon, returns, totalValue]);
 
   const layout = useMemo(
     () =>
@@ -332,7 +193,7 @@ export function PortfolioMap({
   );
   const selectedEntry =
     entries.find((entry) => entry.holding.id === selectedId) ?? entries[0];
-  const needsHistory = horizon !== "1d" && horizon !== "total";
+  const needsHistory = isPeriod(horizon);
 
   const handleLayout = (event: LayoutChangeEvent) => {
     const width = event.nativeEvent.layout.width;
@@ -493,7 +354,11 @@ export function PortfolioMap({
           </View>
           <View style={styles.detailGrid}>
             <Detail
-              label="Return"
+              label={
+                selectedEntry.returnSince
+                  ? `Return since ${formatShortDate(selectedEntry.returnSince)}`
+                  : "Return"
+              }
               value={formatPercent(selectedEntry.returnPercent)}
               valueColor={
                 selectedEntry.returnPercent === null
