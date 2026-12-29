@@ -54,6 +54,9 @@ Airtable stays the source of truth, but loads are served from Convex:
 - `portfolioPositionViews` and `portfolioPositionRecords` hold each portfolio
   view's Positions for five minutes. The web page first shows whatever is
   stored, however old, then replaces it.
+- `portfolioDailyCloses` holds the market closes from before an account's first
+  snapshot (`convex/lib/dailyCloses.ts`). Those days are over, so each ticker is
+  fetched once, from Alpaca or else Yahoo.
 - The web page asks for history only when the chosen chart and range use it,
   and keeps what it has loaded while moving between portfolios. The phone
   loads a portfolio when it is opened.
@@ -123,13 +126,19 @@ The web page and the phone's map share one calculation
 (`convex/lib/portfolioPeriod.ts`), so a holding reads the same in every
 portfolio:
 
-- A holding's return runs from the range's first snapshot or, if it only
-  appears later, from its own first snapshot; the date is then shown. It never
-  falls back to the gain since purchase. Splits are taken out.
+- A range starts on its real date, whatever the portfolio's own start date and
+  however late an account began being recorded. An account that evidently
+  existed before its first snapshot is taken to have held the same shares until
+  then, at each day's market close. The page says so wherever it does this.
+- A holding bought during the range is measured from when it was bought, and
+  one that was not trading yet from its first close; the date is then shown.
+  Returns never fall back to the gain since purchase. Splits are taken out.
 - The portfolio's return is time-weighted: each step's price gain relative to
   what was held going into it, compounded. It includes holdings sold since.
-- Accounts whose snapshots begin during the range are not counted as money
-  coming in. What they already owned is shown separately as first recorded.
+- Holdings with no market price before their account's first snapshot, such as
+  individual bonds, are not counted as money coming in. They are shown
+  separately as first recorded.
+- Total, and the phone's history chart, show only what was recorded.
 - An account that skips days between two snapshots, such as one recorded
   monthly, keeps its last known positions for them, at that day's prices where
   another account has one.
@@ -139,8 +148,9 @@ portfolio:
   unknown.
 
 `convex/portfolioConsistency.test.ts` invents households at random and checks
-that these figures agree with each other. A trade on the same day as a split
-cannot be told apart from it and is the one case left out.
+that these figures agree with each other. Two cases cannot be told from
+snapshots and are left out: a trade on the same day as a split, and a split
+while a ticker was not held.
 
 ## Mutual funds
 

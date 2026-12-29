@@ -7,6 +7,11 @@ import { ResponsiveContainer, Treemap } from "recharts";
 import type { TreemapNode } from "recharts/types/chart/Treemap";
 import { api } from "../../../convex/_generated/api";
 import {
+  assumedUntil,
+  recordedPoints,
+  withAssumedHoldings,
+} from "../../../convex/lib/assumedHoldings";
+import {
   findBaseline,
   isPeriod,
   measurePerformance,
@@ -598,17 +603,35 @@ function PortfolioContent() {
   const shownSession = liveSession ?? (detailedWindow ? windowSession : null);
   const isLive = shownSession !== null && isSessionLive(shownSession);
 
+  // Ranges start on their own date, so accounts recorded later count from then
+  // too. Total shows only what was recorded.
+  const points = useMemo(
+    () =>
+      history?.status !== "ok"
+        ? []
+        : horizon === "total"
+          ? recordedPoints(history.points, history.startDate)
+          : withAssumedHoldings(history.points),
+    [history, horizon],
+  );
   const baselinePoint = useMemo(
     () =>
       history?.status === "ok"
         ? findBaseline(
-            history.points,
+            points,
             horizon,
             snapshot?.summary.latestPriceDate ?? null,
             today,
           )
         : null,
-    [history, horizon, snapshot?.summary.latestPriceDate, today],
+    [history, horizon, points, snapshot?.summary.latestPriceDate, today],
+  );
+  const assumed = useMemo(
+    () =>
+      history?.status === "ok"
+        ? assumedUntil(history.points, baselinePoint?.date ?? null)
+        : new Map<string, string>(),
+    [baselinePoint, history],
   );
 
   const performance = useMemo(
@@ -616,10 +639,10 @@ function PortfolioContent() {
       measurePerformance({
         holdings: view?.status === "ok" ? view.holdings : [],
         horizon,
-        points: history?.status === "ok" ? history.points : [],
+        points,
         baselineDate: baselinePoint?.date ?? null,
       }),
-    [baselinePoint, history, horizon, view],
+    [baselinePoint, horizon, points, view],
   );
   const portfolioTotal = performance.total;
 
@@ -681,6 +704,13 @@ function PortfolioContent() {
   const activeEntry =
     holdingDetails.find((detail) => detail.id === hoveredId) ??
     holdingDetails[0];
+  const activeAssumedUntil =
+    activeEntry &&
+    assumed.get(activeEntry.ticker === "Cash" ? "" : activeEntry.ticker);
+  const lastAssumed = [...assumed.values()].sort().at(-1);
+  const assumedNote = lastAssumed
+    ? `assumes same shares before ${formatShortDate(lastAssumed)}`
+    : null;
 
   const selectAll = () => {
     setScopeMode("all");
@@ -1019,6 +1049,14 @@ function PortfolioContent() {
                   {portfolioTotal.effects ? (
                     <ChangeSources effects={portfolioTotal.effects} />
                   ) : null}
+                  {assumedNote ? (
+                    <span
+                      className="text-xs text-(--muted)"
+                      title="Some accounts were first recorded during this period. Until then they count as holding the same shares, at market prices."
+                    >
+                      {assumedNote}
+                    </span>
+                  ) : null}
                   {portfolioTotal.recordedValue >= 0.5 ? (
                     <span
                       className="text-xs tabular-nums text-(--muted)"
@@ -1198,7 +1236,7 @@ function PortfolioContent() {
               ) : chartView === "time" ? (
                 history?.status === "ok" ? (
                   <ValueOverTime
-                    points={history.points}
+                    points={points}
                     windowStart={timeWindowStart}
                     today={today}
                     hidden={hiddenTickers}
@@ -1252,6 +1290,13 @@ function PortfolioContent() {
                     <p className="truncate text-xs text-(--muted)">
                       {activeEntry.companyName}
                     </p>
+                    {activeAssumedUntil ? (
+                      <p className="text-xs text-(--muted)">
+                        Assumes the same{" "}
+                        {activeEntry.ticker === "Cash" ? "amount" : "shares"}{" "}
+                        before {formatShortDate(activeAssumedUntil)}
+                      </p>
+                    ) : null}
                   </div>
                   <div>
                     <p className="text-xs text-(--muted)">

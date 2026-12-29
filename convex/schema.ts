@@ -384,6 +384,15 @@ export default defineSchema({
     userId: v.string(),
     data: v.string(),
   }),
+  // Market closes from before some account's first snapshot, one row per
+  // ticker, with a close per weekday. Holds no amounts and no owner.
+  portfolioDailyCloses: defineTable({
+    ticker: v.string(),
+    from: v.string(),
+    through: v.string(),
+    closes: v.array(v.number()),
+    fetchedAt: v.number(),
+  }).index("by_ticker", ["ticker"]),
   // One row per portfolio load, kept for a month, to see what was asked for
   // and what it cost. Never holds amounts or tickers.
   portfolioLoads: defineTable({

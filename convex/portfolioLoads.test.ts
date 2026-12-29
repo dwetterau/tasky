@@ -13,6 +13,7 @@ vi.mock("./apiKeys", async (importOriginal) => ({
 
 import { api, internal } from "./_generated/api";
 import { decodeHistory } from "./lib/compactHistory";
+import { withAssumedHoldings } from "./lib/assumedHoldings";
 import { createAccountSnapshotPayload } from "./lib/accountSnapshots";
 import schema from "./schema";
 import { modules } from "./test.setup";
@@ -241,3 +242,60 @@ it("deletes load records after a month", async () => {
   const kept = await t.run((ctx) => ctx.db.query("portfolioLoads").collect());
   expect(kept.map((load) => load.at)).toEqual([NOW - 86_400_000]);
 });
+
+it("starts a range on its own date, at market prices", async () => {
+  // Past the first test's clock, which the Airtable throttle remembers.
+  vi.setSystemTime(NOW + 60 * 60_000);
+  const { t, portfolioId } = await setup();
+  vi.stubEnv("ALPACA_API_KEY", "key");
+  vi.stubEnv("ALPACA_SECRET_KEY", "secret");
+  const airtable = fetch;
+  let priceRequests = 0;
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input);
+    if (url.hostname !== "data.alpaca.markets") return await airtable(input);
+    priceRequests += 1;
+    return Response.json({
+      bars: {
+        AAA: [
+          { t: "2025-12-01T05:00:00Z", c: 8 },
+          { t: "2026-01-14T05:00:00Z", c: 11 },
+          { t: "2026-01-15T05:00:00Z", c: 12 },
+        ],
+      },
+    });
+  });
+  // The portfolio itself was only set up after the range begins.
+  await t.run((ctx) => ctx.db.patch(portfolioId, { startDate: "2026-02-01" }));
+
+  const load = async () => {
+    const history = await t.action(api.portfolio.getCompactHistory, {
+      portfolioId,
+      startDate: "2025-12-05",
+      assumeEarlier: true,
+    });
+    expect(history.status).toBe("ok");
+    return withAssumedHoldings(decodeHistory(history.data));
+  };
+  const points = await load();
+  expect(points[0]).toMatchObject({
+    date: "2025-12-05",
+    totalValue: 80,
+    holdings: [{ ticker: "AAA", quantity: 10, value: 80 }],
+  });
+  expect(points.find((point) => point.date === "2026-01-14")).toMatchObject({
+    totalValue: 110,
+  });
+  // Days that are over keep their price, so nothing is fetched twice.
+  expect(await load()).toEqual(points);
+  expect(priceRequests).toBe(1);
+
+  const recorded = await t.action(api.portfolio.getCompactHistory, {
+    portfolioId,
+    startDate: "2025-12-05",
+  });
+  expect(
+    decodeHistory(recorded.data).every((point) => point.date >= "2026-02-01"),
+  ).toBe(true);
+  vi.unstubAllEnvs();
+}, 20_000);

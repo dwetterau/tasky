@@ -10,6 +10,11 @@ import {
   View,
 } from "react-native";
 import {
+  assumedUntil,
+  withAssumedHoldings,
+} from "tasky-convex/lib/assumedHoldings";
+import type { HistoryPoint } from "tasky-convex/lib/compactHistory";
+import {
   findBaseline,
   isPeriod,
   measurePerformance,
@@ -42,16 +47,6 @@ type MapHolding = {
   costedFraction?: number;
   dayReturn?: number | null;
   dayReturnPercent?: number | null;
-};
-
-type HistoryPoint = {
-  date: string;
-  holdings: {
-    ticker: string;
-    quantity: number;
-    value: number;
-  }[];
-  untracked?: { ticker: string; quantity: number }[];
 };
 
 const HORIZONS: { value: Horizon; label: string }[] = [
@@ -166,18 +161,18 @@ export function PortfolioMap({
   const mapHeight =
     mapWidth > 0 ? Math.max(400, Math.min(520, mapWidth * 1.25)) : 440;
 
-  const entries = useMemo(
-    () =>
-      measurePerformance({
-        holdings,
-        horizon,
-        points: historyPoints,
-        baselineDate:
-          findBaseline(historyPoints, horizon, latestPriceDate, localToday())
-            ?.date ?? null,
-      }).holdings,
-    [historyPoints, holdings, horizon, latestPriceDate],
-  );
+  const { entries, assumed } = useMemo(() => {
+    // Accounts recorded later count from the range's own start.
+    const points = withAssumedHoldings(historyPoints);
+    const baselineDate =
+      findBaseline(points, horizon, latestPriceDate, localToday())?.date ??
+      null;
+    return {
+      entries: measurePerformance({ holdings, horizon, points, baselineDate })
+        .holdings,
+      assumed: assumedUntil(historyPoints, baselineDate),
+    };
+  }, [historyPoints, holdings, horizon, latestPriceDate]);
 
   const layout = useMemo(
     () =>
@@ -193,6 +188,8 @@ export function PortfolioMap({
   );
   const selectedEntry =
     entries.find((entry) => entry.holding.id === selectedId) ?? entries[0];
+  const selectedAssumedUntil =
+    selectedEntry && assumed.get(selectedEntry.holding.ticker);
   const needsHistory = isPeriod(horizon);
 
   const handleLayout = (event: LayoutChangeEvent) => {
@@ -401,6 +398,13 @@ export function PortfolioMap({
               changeColor={colors.secondaryLabel}
             />
           </View>
+          {selectedAssumedUntil ? (
+            <Text style={styles.loadingHistoryText}>
+              Assumes the same{" "}
+              {selectedEntry.holding.ticker ? "shares" : "amount"} before{" "}
+              {formatShortDate(selectedAssumedUntil)}
+            </Text>
+          ) : null}
         </View>
       ) : null}
     </View>

@@ -1,4 +1,5 @@
 import { isCashEquivalentTicker } from "./cashEquivalents";
+import { closeOn, weekdays, type DailyCloses } from "./dailyCloses";
 
 export const ACCOUNT_SNAPSHOT_SCHEMA_VERSION = 1 as const;
 
@@ -62,9 +63,10 @@ export type PortfolioSnapshotHistoryPoint = {
    * What accounts whose snapshots only begin after this date evidently already
    * owned: shares, or dollars for cash (the empty ticker). They are left out of
    * `holdings` and the totals because there is no record of their value on this
-   * date.
+   * date. `value` is what they were worth at that day's market price, when
+   * prices were asked for and one is known.
    */
-  untracked?: Array<{ ticker: string; quantity: number }>;
+  untracked?: Array<{ ticker: string; quantity: number; value?: number }>;
 };
 
 // A position bought on its account's first snapshot day costs what it is
@@ -88,13 +90,98 @@ function ownedBeforeTracking(position: AccountSnapshotPosition): boolean {
  */
 function heldBeforeTracking(
   first: AccountSnapshotPayload,
-): Array<{ ticker: string; quantity: number }> {
+): Array<{ ticker: string; quantity: number; value: number }> {
   if (!first.positions.some(ownedBeforeTracking)) return [];
   return first.positions.flatMap((position) => {
     const ticker = position.ticker.trim().toUpperCase();
     const quantity = ticker ? position.quantity : position.value;
-    return quantity > 0 ? [{ ticker, quantity }] : [];
+    return quantity > 0 ? [{ ticker, quantity, value: position.value }] : [];
   });
+}
+
+// Wider than a day's move, so only a split makes a recorded price and the
+// split-adjusted close of the same day differ by more.
+const SPLIT_PRICE_RATIO = 1.25;
+
+type SplitBasis = Array<{ date: string; ratio: number }>;
+
+/**
+ * How recorded prices of a ticker compare with its split-adjusted closes: 1,
+ * or for days before a later split, that split's ratio. One entry per change.
+ */
+function splitBasisOf(
+  ticker: string,
+  recorded: AccountSnapshotPayload[],
+  series: DailyCloses,
+): SplitBasis {
+  const basis: SplitBasis = [];
+  for (const { date, positions } of recorded) {
+    const position = positions.find(
+      (candidate) =>
+        candidate.ticker.trim().toUpperCase() === ticker &&
+        candidate.quantity > 0 &&
+        candidate.value > 0,
+    );
+    const close = closeOn(series, date);
+    if (!position || close === null) continue;
+    const exact = position.value / position.quantity / close;
+    const differs = (ratio: number, other: number) =>
+      Math.max(ratio / other, other / ratio) > SPLIT_PRICE_RATIO;
+    const last = basis.at(-1);
+    if (last && !differs(exact, last.ratio)) continue;
+    const factor = Math.max(exact, 1 / exact);
+    const whole = Math.round(factor * 2) / 2;
+    const ratio = !differs(exact, 1) ? 1 : exact > 1 ? whole : 1 / whole;
+    basis.push({ date, ratio });
+  }
+  return basis;
+}
+
+function basisOn(basis: SplitBasis, date: string): number {
+  return (
+    basis.filter((entry) => entry.date <= date).at(-1) ?? basis[0]
+  )?.ratio ?? 1;
+}
+
+/**
+ * The accounts whose snapshots only begin after `startDate` although they
+ * already existed, and what is needed to price them before then.
+ */
+export function findLateAccounts(
+  snapshots: AccountSnapshotPayload[],
+  accountRecordIds: Iterable<string>,
+  startDate: string,
+): { tickers: string[]; through: string } | null {
+  const selected = new Set(accountRecordIds);
+  const tickers = new Set<string>();
+  let through = "";
+  for (const first of firstSnapshotByAccount(snapshots).values()) {
+    if (!selected.has(first.accountRecordId) || first.date <= startDate) {
+      continue;
+    }
+    const held = heldBeforeTracking(first);
+    if (held.length === 0) continue;
+    if (first.date > through) through = first.date;
+    for (const { ticker } of held) if (ticker) tickers.add(ticker);
+  }
+  return through ? { tickers: [...tickers].sort(), through } : null;
+}
+
+function firstSnapshotByAccount(
+  snapshots: AccountSnapshotPayload[],
+): Map<string, AccountSnapshotPayload> {
+  const firstSnapshots = new Map<string, AccountSnapshotPayload>();
+  for (const snapshot of snapshots) {
+    const first = firstSnapshots.get(snapshot.accountRecordId);
+    if (
+      !first ||
+      snapshot.date < first.date ||
+      (snapshot.date === first.date && snapshot.capturedAt >= first.capturedAt)
+    ) {
+      firstSnapshots.set(snapshot.accountRecordId, snapshot);
+    }
+  }
+  return firstSnapshots;
 }
 
 export type CompleteAccountSnapshotDay = {
@@ -268,9 +355,11 @@ export function buildCompleteAccountSnapshotDays(
  * combined with. It keeps its last known positions, valued at that day's price
  * wherever another account recorded one. Days after an account's latest
  * snapshot are left alone: a sync may only be part-way through them.
+ * `extraDates` are filled in even if no account recorded them.
  */
 function carryForwardSkippedDays(
   snapshots: AccountSnapshotPayload[],
+  extraDates: string[],
 ): AccountSnapshotPayload[] {
   const byDate = new Map<string, Map<string, AccountSnapshotPayload>>();
   const lastDate = new Map<string, string>();
@@ -288,8 +377,9 @@ function carryForwardSkippedDays(
 
   const carried: AccountSnapshotPayload[] = [];
   const latest = new Map<string, AccountSnapshotPayload>();
-  for (const date of [...byDate.keys()].sort()) {
-    const recorded = byDate.get(date)!;
+  for (const date of [...new Set([...byDate.keys(), ...extraDates])].sort()) {
+    const recorded =
+      byDate.get(date) ?? new Map<string, AccountSnapshotPayload>();
     const prices = new Map<string, number>();
     for (const snapshot of recorded.values()) {
       for (const { ticker, quantity, value } of snapshot.positions) {
@@ -323,41 +413,93 @@ function carryForwardSkippedDays(
   return carried;
 }
 
+/**
+ * One point per recorded day. With `earlier`, there is also a point for every
+ * weekday from `earlier.from` until the last account began being recorded, and
+ * whatever was owned but not yet recorded on a day is priced from
+ * `earlier.closes`.
+ */
 export function buildPortfolioSnapshotHistory(
   allSnapshots: AccountSnapshotPayload[],
   accountRecordIds: Iterable<string>,
+  earlier?: {
+    from: string;
+    through: string;
+    closes: ReadonlyMap<string, DailyCloses>;
+  },
 ): PortfolioSnapshotHistoryPoint[] {
   const selected = new Set(accountRecordIds);
   const recorded = allSnapshots.filter((snapshot) =>
     selected.has(snapshot.accountRecordId),
   );
-  const snapshots = [...recorded, ...carryForwardSkippedDays(recorded)];
-  // Each selected account's earliest snapshot, for the days before it.
-  const firstSnapshots = new Map<string, AccountSnapshotPayload>();
-  for (const snapshot of snapshots) {
-    const first = firstSnapshots.get(snapshot.accountRecordId);
-    if (
-      !first ||
-      snapshot.date < first.date ||
-      (snapshot.date === first.date && snapshot.capturedAt >= first.capturedAt)
-    ) {
-      firstSnapshots.set(snapshot.accountRecordId, snapshot);
+  const extraDates = earlier ? weekdays(earlier.from, earlier.through) : [];
+  const snapshots = [
+    ...recorded,
+    ...carryForwardSkippedDays(recorded, extraDates),
+  ];
+  const late = [...firstSnapshotByAccount(recorded).values()].map((first) => ({
+    date: first.date,
+    held: heldBeforeTracking(first),
+  }));
+  const byDay = [...recorded].sort((a, b) => a.date.localeCompare(b.date));
+  const splitBases = new Map<string, SplitBasis>();
+  for (const { ticker } of late.flatMap((first) => first.held)) {
+    const series = earlier?.closes.get(ticker);
+    if (series && !splitBases.has(ticker)) {
+      splitBases.set(ticker, splitBasisOf(ticker, byDay, series));
     }
   }
+  /** What a position first recorded on `firstDate` was on an earlier day. */
+  const earlierPosition = (
+    position: { ticker: string; quantity: number; value: number },
+    firstDate: string,
+    date: string,
+  ): { quantity: number; value: number | null } => {
+    const { ticker, quantity } = position;
+    if (!earlier || date < earlier.from) return { quantity, value: null };
+    if (!ticker) return position;
+    const series = earlier.closes.get(ticker);
+    const close = series ? closeOn(series, date) : null;
+    if (close === null) return { quantity, value: null };
+    // Closes are adjusted for splits since; recorded share counts are not.
+    const basis = splitBases.get(ticker)!;
+    const adjusted = quantity * basisOn(basis, firstDate);
+    return {
+      quantity: adjusted / basisOn(basis, date),
+      value: adjusted * close,
+    };
+  };
   const untrackedOn = (date: string) => {
-    const quantities = new Map<string, number>();
-    for (const first of firstSnapshots.values()) {
+    const owned = new Map<string, { quantity: number; value: number | null }>();
+    for (const first of late) {
       if (first.date <= date) continue;
-      for (const { ticker, quantity } of heldBeforeTracking(first)) {
-        quantities.set(ticker, (quantities.get(ticker) ?? 0) + quantity);
+      for (const position of first.held) {
+        const { quantity, value } = earlierPosition(position, first.date, date);
+        const known = owned.get(position.ticker);
+        owned.set(position.ticker, {
+          quantity: (known?.quantity ?? 0) + quantity,
+          value:
+            value === null || known?.value === null
+              ? null
+              : (known?.value ?? 0) + value,
+        });
       }
     }
-    return [...quantities]
-      .map(([ticker, quantity]) => ({ ticker, quantity }))
+    return [...owned]
+      .map(([ticker, { quantity, value }]) => ({
+        ticker,
+        quantity,
+        ...(value === null ? {} : { value }),
+      }))
       .sort((a, b) => a.ticker.localeCompare(b.ticker));
   };
 
-  return buildCompleteAccountSnapshotDays(snapshots, selected).map(
+  const days = buildCompleteAccountSnapshotDays(snapshots, selected);
+  const firstDay = days[0]?.date;
+  const before = extraDates
+    .filter((date) => firstDay !== undefined && date < firstDay)
+    .map((date) => ({ date, snapshots: [] as AccountSnapshotPayload[] }));
+  return [...before, ...days].map(
     ({ date, snapshots: accountSnapshots }) => {
       const accounts = accountSnapshots
         .map((snapshot) => ({
