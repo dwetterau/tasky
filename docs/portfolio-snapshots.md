@@ -83,6 +83,14 @@ Alpaca's market calendar.
 - Map, Bars and the header figures still use the snapshot baseline on these
   horizons, so their totals can differ slightly from the Detailed chart.
 
+## Value change and return
+
+On the 1W, 1M, 3M and YTD horizons the dollars beside a value are the change in
+that value since the baseline snapshot, split into the part that came from
+price and the part that came from shares bought or sold
+(`convex/lib/portfolioAttribution.ts`). The return percent follows price alone,
+so selling shares lowers the value but not the return.
+
 ## Mutual funds
 
 Mutual funds have no live price. Where one tracks the same index as an

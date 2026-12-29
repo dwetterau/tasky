@@ -146,7 +146,7 @@ function formatCompactCurrency(value: number): string {
 }
 
 /** Changes too small to matter read as a dash instead of "+$0". */
-function formatEffect(value: number): string {
+export function formatEffect(value: number): string {
   if (Math.abs(value) < 0.5) return "—";
   return `${value > 0 ? "+" : "−"}${formatCompactCurrency(Math.abs(value))}`;
 }

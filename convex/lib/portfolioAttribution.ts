@@ -171,3 +171,27 @@ export function attributeChanges(points: AttributionPoint[]): Attribution {
     ),
   };
 }
+
+/**
+ * Attributes each holding's change from a baseline snapshot to what is held
+ * now. The snapshots in between decide how much of a sale's effect is price
+ * and how much is shares; the current holdings close the last step, so the
+ * result always ends at the value being shown even if it is newer than the
+ * latest snapshot. Holdings sold entirely since the baseline are included.
+ */
+export function attributeSinceBaseline(
+  points: AttributionPoint[],
+  baselineDate: string,
+  current: AttributionHolding[],
+): Attribution {
+  const inPeriod = points.filter((point) => point.date >= baselineDate);
+  const latestDate = inPeriod.reduce(
+    (latest, point) => (point.date > latest ? point.date : latest),
+    baselineDate,
+  );
+  // Sorting is stable, so sharing the last snapshot's date keeps this last.
+  return attributeChanges([
+    ...inPeriod,
+    { date: latestDate, holdings: current },
+  ]);
+}
