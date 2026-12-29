@@ -12,6 +12,7 @@ vi.mock("./portfolio", () => ({
   readPortfolioSnapshot: vi.fn(),
   readPortfolioSnapshotHistories: vi.fn(),
   getPortfolioConfigurations: vi.fn(),
+  createPositionsReader: vi.fn(() => vi.fn()),
 }));
 beforeEach(() => {
   vi.mocked(getPortfolioConfigurations).mockResolvedValue([
@@ -80,6 +81,7 @@ it("exports saved holdings for the enrolled user and retains their age on failur
     "user-a",
     "recent",
     expect.objectContaining({ name: "Schwab" }),
+    expect.anything(),
   );
   expect(fresh.payload).toMatchObject({
     totalValue: 161,
@@ -156,6 +158,7 @@ it("exports saved holdings for the enrolled user and retains their age on failur
     "user-a",
     false,
     expect.objectContaining({ name: "Schwab" }),
+    expect.anything(),
   );
   expect(
     (

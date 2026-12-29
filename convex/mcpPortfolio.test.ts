@@ -46,11 +46,34 @@ const source: PortfolioSnapshotHistory = {
 
 function setup(result: PortfolioSnapshotHistory = source) {
   const history = vi.fn<PortfolioExecutors["history"]>(async () => result);
-  const handlers = createPortfolioToolHandlers({ history }, () =>
+  const loads = vi.fn<PortfolioExecutors["loads"]>(async () => ({
+    portfolios: [{ id: "p1", name: "Example" }],
+    loads: [
+      {
+        at: Date.parse("2026-03-04T14:00:00Z"),
+        kind: "history",
+        client: "web",
+        portfolioIds: ["p1"],
+        allPortfolios: false,
+        startDate: "2026-02-01",
+        status: "ok",
+        durationMs: 300,
+        airtableRequests: 0,
+        convexBytes: 1_000,
+        responseBytes: 500,
+      },
+    ],
+    truncated: false,
+  }));
+  const handlers = createPortfolioToolHandlers({ history, loads }, () =>
     Date.parse("2026-03-04T15:00:00Z"),
   );
-  const call = async (args: unknown, granted = [PORTFOLIO_READ_SCOPE]) => {
-    const response = await handlers.readPortfolioSnapshots!(
+  const call = async (
+    args: unknown,
+    granted = [PORTFOLIO_READ_SCOPE],
+    tool = "readPortfolioSnapshots",
+  ) => {
+    const response = await handlers[tool]!(
       1,
       "user",
       scopes(...granted),
@@ -62,12 +85,15 @@ function setup(result: PortfolioSnapshotHistory = source) {
       data: body.result ? JSON.parse(body.result.content[0]!.text) : undefined,
     };
   };
-  return { history, call };
+  return { history, loads, call };
 }
 
 describe("portfolio MCP tool", () => {
   it("is only listed and callable with the portfolio scope", async () => {
-    expect(portfolioToolDescriptors(scopes("tasks:read"))).toEqual([]);
+    expect(
+      portfolioToolDescriptors(scopes("tasks:read")).map((tool) => tool.name),
+    ).toEqual(["readPortfolioLoads"]);
+    expect(portfolioToolDescriptors(scopes("signals:read"))).toEqual([]);
     expect(
       portfolioToolDescriptors(scopes(PORTFOLIO_READ_SCOPE)).map(
         (tool) => tool.name,
@@ -78,6 +104,39 @@ describe("portfolio MCP tool", () => {
     const { error } = await call({}, ["tasks:read"]);
     expect(error?.code).toBe(-32001);
     expect(history).not.toHaveBeenCalled();
+  });
+
+  it("reports loads, naming portfolios only with the portfolio scope", async () => {
+    const { loads, call } = setup();
+    const { data } = await call({}, ["tasks:read"], "readPortfolioLoads");
+    expect(loads).toHaveBeenCalledWith({
+      userId: "user",
+      since: Date.parse("2026-03-03T15:00:00Z"),
+    });
+    expect(data.summary).toEqual([
+      {
+        group: "web history",
+        count: 1,
+        medianMs: 300,
+        maxMs: 300,
+        airtableRequests: 0,
+        convexBytes: 1_000,
+        responseBytes: 500,
+      },
+    ]);
+    expect(data.loads[0].portfolioCount).toBe(1);
+    expect(JSON.stringify(data)).not.toContain("Example");
+    expect(JSON.stringify(data)).not.toContain("p1");
+
+    const named = await call(
+      { hours: 1 },
+      ["tasks:read", PORTFOLIO_READ_SCOPE],
+      "readPortfolioLoads",
+    );
+    expect(named.data.loads[0].portfolios).toEqual(["Example"]);
+    expect(
+      (await call({}, ["signals:read"], "readPortfolioLoads")).error?.code,
+    ).toBe(-32001);
   });
 
   it("defaults to the last 30 days and splits each holding's change", async () => {

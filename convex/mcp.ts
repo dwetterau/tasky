@@ -967,6 +967,8 @@ const mcpServerHandler = httpAction(async (ctx, req) => {
         const portfolioHandlers = createPortfolioToolHandlers({
           history: (args) =>
             ctx.runAction(internal.portfolio.getSnapshotHistoryForMcp, args),
+          loads: (args) =>
+            ctx.runQuery(internal.portfolio.listLoadsForMcp, args),
         });
         const journalHandlers = createJournalToolHandlers({
         search_journal: (args) =>

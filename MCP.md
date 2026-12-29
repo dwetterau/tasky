@@ -329,6 +329,13 @@ without a share count have no price, so their whole change is a
 `quantityEffect`. Only days where every account in scope has a snapshot are
 returned.
 
+### `readPortfolioLoads` (`tasks:read`)
+
+Lists recent portfolio page loads for diagnosing slowness and usage, newest
+first, with a summary per client and kind. Takes an optional `hours` (default
+24, at most 720). Sizes are approximate. It never returns holdings or amounts,
+and names portfolios only when the session also has `portfolio:read`.
+
 ### `publishWidgetData` (`widgets:write`)
 
 Publishes an immutable data row for a registered widget kind. The server

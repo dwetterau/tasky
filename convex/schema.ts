@@ -322,10 +322,16 @@ export default defineSchema({
     pendingHash: v.optional(v.string()), deliveredHash: v.optional(v.string()),
     lastSuccessAt: v.optional(v.number()),
     lastError: v.optional(v.string()),
+    // Moved to homepagePortfolioSnapshots; read only until the next change.
     portfolioSnapshot: v.optional(v.string()),
     exportRequested: v.optional(v.boolean()),
     priceSyncStartedAt: v.optional(v.number()),
   }).index("by_user", ["userId"]).index("by_enabled_next_run", ["enabled", "nextRunAt"]),
+  // Kept out of the enrollment, which is read and rewritten on every run.
+  homepagePortfolioSnapshots: defineTable({
+    enrollmentId: v.id("homepageEnrollments"),
+    snapshot: v.string(),
+  }).index("by_enrollment", ["enrollmentId"]),
   widgetData: defineTable({
     userId: v.string(),
     kind: widgetKind,
@@ -355,6 +361,50 @@ export default defineSchema({
     .index("by_user_view", ["userId", "airtableViewId"]),
   // A cache of Airtable account snapshots: one document per account and
   // month, so years of daily history can be read without paging Airtable.
+  // `data` is compact text written by convex/lib/snapshotCache.ts.
+  portfolioSnapshotArchive: defineTable({
+    userId: v.string(),
+    accountRecordId: v.string(),
+    month: v.string(), // YYYY-MM
+    data: v.string(),
+  }).index("by_user_account_month", ["userId", "accountRecordId", "month"]),
+  // Positions as last read from Airtable, one row per portfolio view. The
+  // records themselves are kept apart so that reading only a view's accounts
+  // or freshness stays small.
+  portfolioPositionViews: defineTable({
+    userId: v.string(),
+    baseId: v.string(),
+    viewId: v.string(),
+    fetchedAt: v.number(),
+    contentHash: v.string(),
+    accountRecordIds: v.array(v.string()),
+    recordsId: v.id("portfolioPositionRecords"),
+  }).index("by_user_view", ["userId", "viewId"]),
+  portfolioPositionRecords: defineTable({
+    userId: v.string(),
+    data: v.string(),
+  }),
+  // One row per portfolio load, kept for a month, to see what was asked for
+  // and what it cost. Never holds amounts or tickers.
+  portfolioLoads: defineTable({
+    userId: v.string(),
+    at: v.number(),
+    kind: v.union(v.literal("snapshot"), v.literal("history")),
+    client: v.union(v.literal("web"), v.literal("ios"), v.literal("unknown")),
+    portfolioIds: v.array(v.string()),
+    allPortfolios: v.boolean(),
+    startDate: v.optional(v.string()),
+    status: v.string(),
+    durationMs: v.number(),
+    airtableRequests: v.number(),
+    /** Approximate cached bytes read from Convex to answer it. */
+    convexBytes: v.number(),
+    responseBytes: v.number(),
+  })
+    .index("by_user_at", ["userId", "at"])
+    .index("by_at", ["at"]),
+  // Superseded by portfolioSnapshotArchive. Emptied when a user's cache is
+  // next built; the table can be dropped once it has no rows.
   portfolioSnapshotMonths: defineTable({
     userId: v.string(),
     accountRecordId: v.string(),
@@ -393,6 +443,10 @@ export default defineSchema({
     cachedThrough: v.string(),
     // When Airtable was last asked for newer days (ms).
     checkedAt: v.number(),
+    // Which storage format the cache was built in; an older one starts over.
+    format: v.optional(v.number()),
+    // Set while the cache is being built and cannot be read yet (ms).
+    buildStartedAt: v.optional(v.number()),
   }).index("by_user", ["userId"]),
   portfolioSyncStates: defineTable({
     userId: v.string(),

@@ -400,6 +400,38 @@ export function mergeLiveTip(
   };
 }
 
+/**
+ * Brings today's price path up to date with a prices-only poll. Returns null
+ * when the poll belongs to another trading day, so the path has to be loaded
+ * again.
+ */
+export function mergeIntradayTip(
+  path: LiveSession,
+  live: LiveSession,
+): LiveSession | null {
+  if (live.sessionDate !== path.sessionDate) return null;
+  const tipAt = live.lastTradeAt;
+  const extend = tipAt > (path.times.at(-1) ?? Infinity);
+  const liveQuotes = quotesByTicker(live);
+  return {
+    ...path,
+    asOf: live.asOf,
+    lastTradeAt: tipAt,
+    times: extend ? [...path.times, tipAt] : path.times,
+    quotes: path.quotes.map((quote) => {
+      const latest = liveQuotes.get(quote.ticker);
+      const price = latest?.price ?? quote.price;
+      return {
+        ...quote,
+        price,
+        previousClose: latest?.previousClose ?? quote.previousClose,
+        priceAt: latest?.priceAt ?? quote.priceAt,
+        prices: extend ? [...quote.prices, price] : quote.prices,
+      };
+    }),
+  };
+}
+
 export type WindowHistoryPoint = {
   date: string;
   holdings: Array<{
