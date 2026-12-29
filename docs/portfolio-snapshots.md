@@ -41,6 +41,32 @@ when available, along with account-level totals and a schema version.
 The old `Price History` table is no longer read or written and can remain as
 archival data.
 
+## What a page load reads
+
+Airtable stays the source of truth, but loads are served from Convex:
+
+- `portfolioSnapshotArchive` holds one document per account and month, as
+  compact text (`convex/lib/compactPositions.ts`): each holding is named once,
+  and its share count and cost are written only on days they change. A sync
+  adds its own snapshots; otherwise Airtable is asked for the last few days at
+  most every six hours. After changing older snapshots in Airtable, run
+  `portfolio:rebuildSnapshotCache`.
+- `portfolioPositionViews` and `portfolioPositionRecords` hold each portfolio
+  view's Positions for five minutes. The web page first shows whatever is
+  stored, however old, then replaces it.
+- The web page asks for history only when the chosen chart and range use it,
+  and keeps what it has loaded while moving between portfolios. The phone
+  loads a portfolio when it is opened.
+
+When the archive is missing or in an older format, the first load starts a
+rebuild in the background and reads from Airtable until that finishes, so
+loads are slower for a minute or so.
+
+Each load is recorded in `portfolioLoads` for 30 days: when, which client,
+which portfolios, how far back, how long the server took, and the Airtable
+requests and bytes it used. It holds no tickers or amounts. The
+`readPortfolioLoads` MCP tool reads it. Live price polls are not recorded.
+
 ## Live 1D view
 
 On the 1D horizon the portfolio page does not wait for the daily snapshot. It
@@ -51,7 +77,8 @@ from the previous close.
 
 - Polling runs every 5 seconds while trades are arriving and the tab is
   visible, every two minutes otherwise, and stops in a
-  background tab.
+  background tab. Only the latest prices are fetched each time; the day's
+  5-minute price path is fetched again every five minutes.
 - Prices use Alpaca's IEX feed (the free plan), so they can differ by a few
   cents from the consolidated tape.
 - Holdings Alpaca cannot price (cash, mutual funds) keep their snapshot value.

@@ -1,8 +1,8 @@
 "use client";
 
 import { useAction, useQuery } from "convex/react";
-import type { FunctionArgs, FunctionReturnType } from "convex/server";
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
+import type { FunctionReturnType } from "convex/server";
+import { useEffect, useMemo, useState, type MouseEvent } from "react";
 import { ResponsiveContainer, Treemap } from "recharts";
 import type { TreemapNode } from "recharts/types/chart/Treemap";
 import { api } from "../../../convex/_generated/api";
@@ -23,6 +23,13 @@ import {
   withProxyQuotes,
 } from "@/lib/portfolioLive";
 import { colorForReturn, RETURN_LEGEND } from "@/lib/portfolioMapColors";
+import {
+  clearPortfolioData,
+  usePortfolioHistory,
+  usePortfolioSnapshot,
+  type PortfolioScope,
+  type PortfolioSnapshot as Snapshot,
+} from "@/lib/usePortfolioData";
 import { useLivePortfolio } from "@/lib/useLivePortfolio";
 import { usePriceWindow } from "@/lib/usePriceWindow";
 import { useAuthSession } from "@/lib/useAuthSession";
@@ -31,10 +38,6 @@ import { IntradayChart } from "./IntradayChart";
 import { formatEffect, ValueOverTime } from "./ValueOverTime";
 
 type Portfolio = FunctionReturnType<typeof api.portfolios.list>[number];
-type Snapshot = FunctionReturnType<typeof api.portfolio.getSnapshot>;
-type History = FunctionReturnType<typeof api.portfolio.getSnapshotHistory>;
-type SnapshotArgs = FunctionArgs<typeof api.portfolio.getSnapshot>;
-type HistoryArgs = FunctionArgs<typeof api.portfolio.getSnapshotHistory>;
 type ScopeMode = "all" | "single" | "custom";
 type Horizon = "1d" | "1w" | "1m" | "3m" | "ytd" | "total";
 type ChartView = "map" | "bars" | "time";
@@ -366,8 +369,6 @@ function readLinkTarget() {
 function PortfolioContent() {
   const [linkTarget] = useState(readLinkTarget);
   const portfolios = useQuery(api.portfolios.list);
-  const getSnapshot = useAction(api.portfolio.getSnapshot);
-  const getHistory = useAction(api.portfolio.getSnapshotHistory);
   const syncPortfolio = useAction(api.portfolio.syncPortfolio);
   const [scopeMode, setScopeMode] = useState<ScopeMode>(
     linkTarget.portfolioId ? "single" : "all",
@@ -381,11 +382,7 @@ function PortfolioContent() {
     linkTarget.view ?? "map",
   );
   const [overTimeView, setOverTimeView] = useState<OverTimeView>("detailed");
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [history, setHistory] = useState<History | null>(null);
-  const [isLoading, setIsLoading] = useState(false);
   const [isSyncing, setIsSyncing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [syncMessage, setSyncMessage] = useState<{
     success: boolean;
     text: string;
@@ -452,10 +449,16 @@ function PortfolioContent() {
           shiftDate(shiftDate(today, horizon === "1d" ? "1w" : horizon), "1w"),
           "1w",
         );
+  // Map and Bars measure 1D from live prices and Total from cost basis, so
+  // only the ranges in between need history there.
+  const needsHistory =
+    chartView === "time" || (horizon !== "1d" && horizon !== "total");
   const [historyStart, setHistoryStart] = useState(neededHistoryStart);
-  if (neededHistoryStart < historyStart) setHistoryStart(neededHistoryStart);
+  if (needsHistory && neededHistoryStart < historyStart) {
+    setHistoryStart(neededHistoryStart);
+  }
 
-  const scopeArgs = useMemo<(SnapshotArgs & HistoryArgs) | null>(() => {
+  const scopeArgs = useMemo<PortfolioScope | null>(() => {
     if (
       !portfolios ||
       portfolios.length === 0 ||
@@ -472,61 +475,18 @@ function PortfolioContent() {
     };
   }, [portfolios, scopeMode, selectedPortfolios]);
 
-  useEffect(() => {
-    if (!scopeArgs) return;
-    let cancelled = false;
-    setIsLoading(true);
-    setError(null);
-    setSnapshot(null);
-    void getSnapshot({ ...scopeArgs, includePriceStatus: true })
-      .then((nextSnapshot) => {
-        if (cancelled) return;
-        setSnapshot(nextSnapshot);
-        if (nextSnapshot.status !== "ok") {
-          setError(nextSnapshot.message ?? "Portfolio data is unavailable.");
-        }
-      })
-      .catch((loadError: unknown) => {
-        if (!cancelled) {
-          setError(
-            loadError instanceof Error
-              ? loadError.message
-              : "Failed to load portfolio data.",
-          );
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [getSnapshot, scopeArgs, refreshVersion]);
-
-  // Reaching further back refetches history without touching the snapshot,
-  // and keeps the shorter history on screen until the longer one arrives.
-  const historyScope = useRef<unknown>(null);
-  useEffect(() => {
-    if (!scopeArgs) return;
-    let cancelled = false;
-    if (historyScope.current !== scopeArgs) {
-      historyScope.current = scopeArgs;
-      setHistory(null);
-    }
-    void getHistory({
-      ...scopeArgs,
-      ...(historyStart ? { startDate: historyStart } : {}),
-    })
-      .then((nextHistory) => {
-        if (!cancelled) setHistory(nextHistory);
-      })
-      .catch(() => {
-        if (!cancelled) setHistory(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [getHistory, historyStart, scopeArgs, refreshVersion]);
+  const { snapshot, isLoading, error } = usePortfolioSnapshot(
+    scopeArgs,
+    scopeKey,
+    refreshVersion,
+  );
+  const history = usePortfolioHistory(
+    scopeArgs,
+    scopeKey,
+    historyStart,
+    needsHistory,
+    refreshVersion,
+  );
 
   // The 1D horizon runs on live prices; the snapshot stays as the source of
   // share counts and as the fallback when no live price is available.
@@ -962,7 +922,10 @@ function PortfolioContent() {
     try {
       const result = await syncPortfolio({});
       setSyncMessage({ success: result.success, text: result.message });
-      if (result.success) setRefreshVersion((version) => version + 1);
+      if (result.success) {
+        clearPortfolioData();
+        setRefreshVersion((version) => version + 1);
+      }
     } catch (syncError) {
       setSyncMessage({
         success: false,

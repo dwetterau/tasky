@@ -43,4 +43,10 @@ crons.daily(
   internal.askClaude.cleanup,
   {},
 );
+crons.daily(
+  "clean portfolio load records",
+  { hourUTC: 9, minuteUTC: 0 },
+  internal.portfolio.cleanupLoads,
+  {},
+);
 export default crons;

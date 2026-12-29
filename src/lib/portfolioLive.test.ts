@@ -4,6 +4,7 @@ import {
   buildIntradaySeries,
   buildWindowSeries,
   isSessionLive,
+  mergeIntradayTip,
   mergeLiveTip,
   withProxyQuotes,
   stackDiverging,
@@ -308,5 +309,41 @@ describe("multi-day window", () => {
     expect(mergeLiveTip(window, { ...live, lastTradeAt: OPEN + 2000 })).toBe(
       window,
     );
+  });
+});
+
+describe("mergeIntradayTip", () => {
+  const poll = (overrides: Partial<LiveSession>): LiveSession => ({
+    ...session,
+    times: [],
+    asOf: OPEN + 8 * 60_000,
+    lastTradeAt: OPEN + 7 * 60_000,
+    quotes: [{ ...session.quotes[0]!, price: 112, prices: [] }],
+    ...overrides,
+  });
+
+  it("adds the latest price to the end of today's path", () => {
+    const merged = mergeIntradayTip(session, poll({}))!;
+    expect(merged.times).toEqual([...session.times, OPEN + 7 * 60_000]);
+    expect(merged.quotes[0]).toMatchObject({
+      price: 112,
+      prices: [101, 105, 110, 112],
+    });
+    expect(merged.asOf).toBe(OPEN + 8 * 60_000);
+  });
+
+  it("leaves the path alone without a newer trade", () => {
+    const merged = mergeIntradayTip(
+      session,
+      poll({ lastTradeAt: session.lastTradeAt }),
+    )!;
+    expect(merged.times).toEqual(session.times);
+    expect(merged.quotes[0]!.prices).toHaveLength(3);
+  });
+
+  it("asks for a new path on another trading day", () => {
+    expect(
+      mergeIntradayTip(session, poll({ sessionDate: "2026-11-30" })),
+    ).toBeNull();
   });
 });

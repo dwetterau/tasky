@@ -4,6 +4,7 @@ import { attributeChanges, holdingKey } from "../lib/portfolioAttribution";
 import {
   hasRequiredScope,
   PORTFOLIO_READ_SCOPE,
+  TASKS_READ_SCOPE,
   type ParsedMcpScopes,
 } from "../mcpScopes";
 import { mcpError, mcpToolResult, type McpToolDescriptor } from "./common";
@@ -65,12 +66,31 @@ export type PortfolioSnapshotHistory = {
   };
 };
 
+export type PortfolioLoads = {
+  portfolios: Array<{ id: string; name: string }>;
+  loads: Array<{
+    at: number;
+    kind: string;
+    client: string;
+    portfolioIds: string[];
+    allPortfolios: boolean;
+    startDate?: string;
+    status: string;
+    durationMs: number;
+    airtableRequests: number;
+    convexBytes: number;
+    responseBytes: number;
+  }>;
+  truncated: boolean;
+};
+
 export type PortfolioExecutors = {
   history: (args: {
     userId: string;
     startDate?: string;
     portfolioName?: string;
   }) => Promise<PortfolioSnapshotHistory>;
+  loads: (args: { userId: string; since: number }) => Promise<PortfolioLoads>;
 };
 
 type PortfolioToolHandler = (
@@ -85,6 +105,33 @@ const inputSchema = z.toJSONSchema(portfolioSnapshotsInputSchema, {
 });
 delete inputSchema.$schema;
 
+const MAX_LOAD_HOURS = 24 * 30;
+
+const portfolioLoadsInputSchema = z
+  .object({
+    hours: z
+      .number()
+      .positive()
+      .max(MAX_LOAD_HOURS)
+      .optional()
+      .describe("How many hours back to look. Defaults to 24."),
+  })
+  .strict();
+
+const loadsInputSchema = z.toJSONSchema(portfolioLoadsInputSchema, {
+  io: "input",
+});
+delete loadsInputSchema.$schema;
+
+/** Reports only what loading cost, so it does not need portfolio access. */
+const loadsDescriptor: McpToolDescriptor = {
+  name: "readPortfolioLoads",
+  description:
+    "Read a log of recent portfolio page loads for diagnosing slowness and usage: when, which client, what was asked for, how long the server took, and how many Airtable requests and bytes it used. Contains no holdings or values. Portfolio names are included only with the portfolio:read scope.",
+  inputSchema: loadsInputSchema,
+  annotations: { readOnlyHint: true },
+};
+
 const descriptors: McpToolDescriptor[] = [
   {
     name: "readPortfolioSnapshots",
@@ -95,11 +142,37 @@ const descriptors: McpToolDescriptor[] = [
   },
 ];
 
-/** The tool is only advertised to sessions that were granted the scope. */
+/** Tools are only advertised to sessions that were granted their scope. */
 export function portfolioToolDescriptors(
   scopes: ParsedMcpScopes,
 ): McpToolDescriptor[] {
-  return hasRequiredScope(scopes, PORTFOLIO_READ_SCOPE) ? descriptors : [];
+  return [
+    ...(hasRequiredScope(scopes, PORTFOLIO_READ_SCOPE) ? descriptors : []),
+    ...(hasRequiredScope(scopes, TASKS_READ_SCOPE) ? [loadsDescriptor] : []),
+  ];
+}
+
+function summarizeLoads(loads: PortfolioLoads["loads"]) {
+  const groups = new Map<string, PortfolioLoads["loads"]>();
+  for (const load of loads) {
+    const key = `${load.client} ${load.kind}`;
+    groups.set(key, [...(groups.get(key) ?? []), load]);
+  }
+  const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
+  return [...groups].map(([group, entries]) => {
+    const durations = entries
+      .map((load) => load.durationMs)
+      .sort((a, b) => a - b);
+    return {
+      group,
+      count: entries.length,
+      medianMs: durations[Math.floor((durations.length - 1) / 2)]!,
+      maxMs: durations.at(-1)!,
+      airtableRequests: sum(entries.map((load) => load.airtableRequests)),
+      convexBytes: sum(entries.map((load) => load.convexBytes)),
+      responseBytes: sum(entries.map((load) => load.responseBytes)),
+    };
+  });
 }
 
 function cents(value: number): number {
@@ -202,6 +275,45 @@ export function createPortfolioToolHandlers(
   now: () => number = Date.now,
 ): Record<string, PortfolioToolHandler> {
   return {
+    readPortfolioLoads: async (rpcId, sessionUserId, parsedScopes, rawArgs) => {
+      if (!hasRequiredScope(parsedScopes, TASKS_READ_SCOPE)) {
+        return mcpError(
+          rpcId,
+          -32001,
+          `Missing required scope: ${TASKS_READ_SCOPE}`,
+        );
+      }
+      const parsed = portfolioLoadsInputSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) {
+        return mcpError(rpcId, -32602, parsed.error.issues[0]!.message);
+      }
+      const { portfolios, loads, truncated } = await executors.loads({
+        userId: sessionUserId,
+        since: now() - (parsed.data.hours ?? 24) * 3_600_000,
+      });
+      const names = new Map(portfolios.map(({ id, name }) => [id, name]));
+      const mayName = hasRequiredScope(parsedScopes, PORTFOLIO_READ_SCOPE);
+      return mcpToolResult(
+        rpcId,
+        {
+          summary: summarizeLoads(loads),
+          truncated,
+          loads: loads.map(({ at, portfolioIds, ...load }) => ({
+            at: new Date(at).toISOString(),
+            ...load,
+            portfolioCount: portfolioIds.length,
+            ...(mayName
+              ? {
+                  portfolios: portfolioIds.map(
+                    (id) => names.get(id) ?? "(deleted)",
+                  ),
+                }
+              : {}),
+          })),
+        },
+        { compact: true },
+      );
+    },
     readPortfolioSnapshots: async (
       rpcId,
       sessionUserId,

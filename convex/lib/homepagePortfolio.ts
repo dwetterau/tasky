@@ -1,6 +1,7 @@
 import type { ActionCtx } from "../_generated/server";
 import { internal } from "../_generated/api";
 import {
+  createPositionsReader,
   getPortfolioConfigurations,
   readPortfolioSnapshotHistories,
   readPortfolioSnapshot,
@@ -124,6 +125,8 @@ export async function collectHomepagePortfolio(
     payload: null,
   };
   const cached = previousPortfolio(previous);
+  // "All" and the history cover the same views as the portfolios themselves.
+  const readPositions = createPositionsReader();
   try {
     const syncState = await ctx.runQuery(
       internal.portfolio.getSyncStateInternal,
@@ -184,6 +187,7 @@ export async function collectHomepagePortfolio(
           userId,
           refreshPriceStatus ? "recent" : false,
           portfolio,
+          { readPositions },
         );
         if (result.status === "ok") {
           freshPortfolioCount += 1;
@@ -213,6 +217,7 @@ export async function collectHomepagePortfolio(
           userId,
           refreshPriceStatus ? "recent" : false,
           configurations,
+          { readPositions },
         );
         if (result.status === "ok") {
           projected.push(
@@ -244,6 +249,7 @@ export async function collectHomepagePortfolio(
           })),
           configurations.length > 1 ? ALL_PORTFOLIOS_ID : null,
           LIMITS.portfolioHistoryPoints,
+          readPositions,
         );
         for (const portfolio of projected) {
           const history = histories.get(portfolio.id);

@@ -9,6 +9,7 @@ import {
   type QueryCtx,
 } from "./_generated/server";
 import { internal } from "./_generated/api";
+import type { Id } from "./_generated/dataModel";
 import { authComponent } from "./auth";
 import {
   confirmationSchema,
@@ -143,7 +144,8 @@ export const prepare = internalAction({
           await collectHomepagePortfolio(
             ctx,
             row.userId,
-            row.portfolioSnapshot,
+            (await ctx.runQuery(internal.homepage.previousPortfolio, { id })) ??
+              undefined,
           ),
         );
     await ctx.runMutation(internal.homepage.freeze, { id, portfolioSnapshot });
@@ -175,6 +177,26 @@ export const requestExport = internalMutation({
     await ctx.scheduler.runAfter(0, internal.homepage.prepare, { id: row._id });
     return { scheduled: true, queued: false };
   },
+});
+
+async function savedPortfolio(
+  ctx: QueryCtx | MutationCtx,
+  id: Id<"homepageEnrollments">,
+) {
+  return await ctx.db
+    .query("homepagePortfolioSnapshots")
+    .withIndex("by_enrollment", (q) => q.eq("enrollmentId", id))
+    .unique();
+}
+
+/** The portfolio module as last exported. */
+export const previousPortfolio = internalQuery({
+  args: { id: v.id("homepageEnrollments") },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, { id }) =>
+    (await savedPortfolio(ctx, id))?.snapshot ??
+    (await ctx.db.get(id))?.portfolioSnapshot ??
+    null,
 });
 
 export const freeze = internalMutation({
@@ -236,8 +258,19 @@ export const freeze = internalMutation({
         pendingHash: hash,
         revision: sourceRevision,
         attempt: 0,
-        ...(portfolioSnapshot ? { portfolioSnapshot } : {}),
+        portfolioSnapshot: undefined,
       });
+      if (portfolioSnapshot) {
+        const saved = await savedPortfolio(ctx, id);
+        if (saved) {
+          await ctx.db.patch(saved._id, { snapshot: portfolioSnapshot });
+        } else {
+          await ctx.db.insert("homepagePortfolioSnapshots", {
+            enrollmentId: id,
+            snapshot: portfolioSnapshot,
+          });
+        }
+      }
     }
     // A lease prevents the cron from double-dispatching while an action is running.
     await ctx.db.patch(id, { nextRunAt: Date.now() + 5 * 60_000 });

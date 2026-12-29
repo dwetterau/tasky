@@ -30,9 +30,11 @@ import {
 } from "./lib/snapshotBackfill";
 import {
   batchMonths,
+  decodeDays,
   fromCachedDay,
   groupSnapshotsByMonth,
 } from "./lib/snapshotCache";
+import { encodeHistory } from "./lib/compactHistory";
 import type { Id } from "./_generated/dataModel";
 
 const POSITIONS_TABLE = "Positions";
@@ -44,13 +46,20 @@ const AIRTABLE_BATCH_SIZE = 10;
 const AIRTABLE_THROTTLE_MS = 220;
 const AIRTABLE_MAX_RETRIES = 3;
 const PRICE_SYNC_LEASE_MS = 30 * 60_000;
-// How long a history read trusts the cache before asking Airtable for newer
+// How long a read trusts the snapshot cache before asking Airtable for newer
 // days, and how many days back it re-reads in case they were updated. A sync
-// marks the cache stale itself, so the recheck only has to catch snapshots
+// writes to the cache itself, so the recheck only has to catch snapshots
 // edited directly in Airtable; each one re-reads every account's recent month
 // documents, which is why it is hours rather than minutes.
 const SNAPSHOT_CACHE_RECHECK_MS = 6 * 60 * 60_000;
 const SNAPSHOT_CACHE_REREAD_DAYS = 3;
+// How long positions read from Airtable are served again without asking.
+const POSITIONS_FRESH_MS = 5 * 60_000;
+// Which accounts a portfolio covers changes far less often than its values,
+// and every positions read refreshes it.
+const POSITION_ACCOUNTS_FRESH_MS = 24 * 60 * 60_000;
+// Loads are not worth recording for longer than it takes to look into them.
+const LOAD_RECORD_DAYS = 30;
 const getTimezoneInternal = makeFunctionReference<
   "query",
   { userId: string },
@@ -68,6 +77,9 @@ type AirtableRecord = {
   createdTime?: string;
   fields: Record<string, unknown>;
 };
+
+/** What one portfolio load cost, for portfolioLoads. */
+export type LoadStats = { airtableRequests: number; convexBytes: number };
 
 type AirtableListResponse = {
   records?: AirtableRecord[];
@@ -325,11 +337,13 @@ async function fetchAirtableRecords({
   baseId,
   table,
   params,
+  stats,
 }: {
   apiKey: string;
   baseId: string;
   table: string;
   params: URLSearchParams;
+  stats?: LoadStats;
 }): Promise<AirtableRecord[]> {
   const records: AirtableRecord[] = [];
   let offset: string | undefined;
@@ -340,6 +354,7 @@ async function fetchAirtableRecords({
       pageParams.set("offset", offset);
     }
     const url = `https://api.airtable.com/v0/${baseId}/${encodeURIComponent(table)}?${pageParams.toString()}`;
+    if (stats) stats.airtableRequests += 1;
     const response = await airtableFetch(url, {
       headers: {
         Authorization: `Bearer ${apiKey}`,
@@ -728,6 +743,7 @@ async function upsertAccountSnapshots(
 async function fetchAccountSnapshotPayloads(
   credentials: PortfolioCredentials,
   startDate: string,
+  stats?: LoadStats,
 ): Promise<{ recordCount: number; snapshots: AccountSnapshotPayload[] }> {
   const params = new URLSearchParams();
   params.set("filterByFormula", `{Date} >= '${startDate}'`);
@@ -740,6 +756,7 @@ async function fetchAccountSnapshotPayloads(
     baseId: credentials.baseId,
     table: ACCOUNT_SNAPSHOTS_TABLE,
     params,
+    stats,
   });
   const snapshots = records.flatMap((record) => {
     const serialized = record.fields["Snapshot JSON"];
@@ -754,14 +771,30 @@ async function fetchAccountSnapshotPayloads(
   return { recordCount: records.length, snapshots };
 }
 
+async function readSnapshotsFromAirtable(
+  credentials: PortfolioCredentials,
+  startDate: string,
+  stats?: LoadStats,
+): Promise<AccountSnapshotPayload[]> {
+  const { recordCount, snapshots } = await fetchAccountSnapshotPayloads(
+    credentials,
+    startDate,
+    stats,
+  );
+  if (recordCount > 0 && snapshots.length === 0) {
+    throw new Error("Account snapshot rows contain invalid JSON.");
+  }
+  return snapshots;
+}
+
 /**
  * Account snapshots from a date onward, served from the Convex cache.
  *
- * Airtable is only asked for days near the end of the cache, and only after a
- * sync or every few hours; the first read for a base copies everything. A
- * snapshot changed
- * in Airtable further back than the re-read window is not picked up until
- * the cache is rebuilt (see rebuildSnapshotCache).
+ * Airtable is only asked for days near the end of the cache, and only every
+ * few hours, because a sync adds its own snapshots. Without a usable cache
+ * one is built in the background and this read goes to Airtable. A snapshot
+ * changed in Airtable further back than the re-read window is not picked up
+ * until the cache is rebuilt (see rebuildSnapshotCache).
  */
 async function readCachedAccountSnapshots(
   ctx: ActionCtx,
@@ -769,65 +802,93 @@ async function readCachedAccountSnapshots(
   credentials: PortfolioCredentials,
   accountRecordIds: Iterable<string>,
   startDate: string,
+  stats?: LoadStats,
 ): Promise<AccountSnapshotPayload[]> {
-  let state = await ctx.runQuery(internal.portfolioSnapshotCache.getState, {
+  const cache = await ctx.runMutation(internal.portfolioSnapshotCache.claim, {
     userId,
+    baseId: credentials.baseId,
+    staleBefore: Date.now() - SNAPSHOT_CACHE_RECHECK_MS,
   });
-  if (state && state.baseId !== credentials.baseId) {
-    while (
-      await ctx.runMutation(internal.portfolioSnapshotCache.clearBatch, {
-        userId,
-      })
-    ) {
-      // Keep clearing until nothing is left.
-    }
-    state = null;
+  if (cache.status === "building") {
+    return await readSnapshotsFromAirtable(credentials, startDate, stats);
   }
-  const now = Date.now();
-  if (!state || now - state.checkedAt > SNAPSHOT_CACHE_RECHECK_MS) {
-    const { recordCount, snapshots } = await fetchAccountSnapshotPayloads(
-      credentials,
-      state
-        ? subtractDays(state.cachedThrough, SNAPSHOT_CACHE_REREAD_DAYS)
-        : "0000-01-01",
-    );
-    if (recordCount > 0 && snapshots.length === 0) {
-      throw new Error("Account snapshot rows contain invalid JSON.");
-    }
-    for (const months of batchMonths(groupSnapshotsByMonth(snapshots))) {
-      await ctx.runMutation(internal.portfolioSnapshotCache.upsertMonths, {
+  if (cache.status === "refresh") {
+    try {
+      const snapshots = await readSnapshotsFromAirtable(
+        credentials,
+        subtractDays(cache.cachedThrough, SNAPSHOT_CACHE_REREAD_DAYS),
+        stats,
+      );
+      for (const months of batchMonths(groupSnapshotsByMonth(snapshots))) {
+        await ctx.runMutation(internal.portfolioSnapshotCache.upsertMonths, {
+          userId,
+          months,
+        });
+      }
+      await ctx.runMutation(internal.portfolioSnapshotCache.advance, {
         userId,
-        months,
+        baseId: credentials.baseId,
+        cachedThrough: latestSnapshotDateOf(snapshots),
+      });
+    } catch (error) {
+      // What is cached is still right, only possibly missing recent days.
+      console.warn("Unable to refresh cached account snapshots:", error);
+      await ctx.runMutation(internal.portfolioSnapshotCache.markStale, {
+        userId,
       });
     }
-    const latestDate = snapshots.reduce(
-      (latest, snapshot) => (snapshot.date > latest ? snapshot.date : latest),
-      state?.cachedThrough ?? "0000-01-01",
-    );
-    await ctx.runMutation(internal.portfolioSnapshotCache.setState, {
-      userId,
-      state: {
-        baseId: credentials.baseId,
-        cachedThrough: latestDate,
-        checkedAt: now,
-      },
-    });
   }
 
-  const fromMonth = startDate.slice(0, 7);
-  const snapshots: AccountSnapshotPayload[] = [];
-  for (const accountRecordId of new Set(accountRecordIds)) {
-    const days = await ctx.runQuery(
-      internal.portfolioSnapshotCache.readAccountDays,
-      { userId, accountRecordId, fromMonth },
-    );
-    for (const day of days) {
-      if (day.date >= startDate) {
-        snapshots.push(fromCachedDay(accountRecordId, day));
-      }
-    }
+  const months = await ctx.runQuery(
+    internal.portfolioSnapshotCache.readMonths,
+    {
+      userId,
+      accountRecordIds: [...new Set(accountRecordIds)],
+      fromMonth: startDate.slice(0, 7),
+    },
+  );
+  return months.flatMap(({ accountRecordId, data }) => {
+    if (stats) stats.convexBytes += data.length;
+    return decodeDays(data)
+      .filter((day) => day.date >= startDate)
+      .map((day) => fromCachedDay(accountRecordId, day));
+  });
+}
+
+function latestSnapshotDateOf(snapshots: AccountSnapshotPayload[]): string {
+  return snapshots.reduce(
+    (latest, snapshot) => (snapshot.date > latest ? snapshot.date : latest),
+    "0000-01-01",
+  );
+}
+
+/** Adds just-synced snapshots to the cache. Never fails the sync. */
+async function cacheSyncedSnapshots(
+  ctx: ActionCtx,
+  userId: string,
+  baseId: string,
+  date: string,
+  payloads: AccountSnapshotPayload[],
+): Promise<void> {
+  try {
+    // Parsed as if read back from Airtable, so both routes cache the same.
+    const snapshots = payloads.flatMap((payload) => {
+      const parsed = parseAccountSnapshotPayload(payload);
+      return parsed ? [parsed] : [];
+    });
+    await ctx.runMutation(internal.portfolioSnapshotCache.recordSynced, {
+      userId,
+      baseId,
+      date,
+      contiguousFrom: subtractDays(date, SNAPSHOT_CACHE_REREAD_DAYS),
+      months: groupSnapshotsByMonth(snapshots),
+    });
+  } catch (error) {
+    console.warn("Unable to cache synced account snapshots:", error);
+    await ctx.runMutation(internal.portfolioSnapshotCache.markStale, {
+      userId,
+    });
   }
-  return snapshots;
 }
 
 export async function readPortfolioSnapshotHistories(
@@ -836,6 +897,7 @@ export async function readPortfolioSnapshotHistories(
   portfolios: Array<{ key: string; portfolio: PortfolioConfiguration }>,
   allKey: string | null,
   maxPoints: number,
+  readPositions?: PositionsReader,
 ): Promise<
   Map<string, { startDate: string; values: Array<number | null> }>
 > {
@@ -851,10 +913,11 @@ export async function readPortfolioSnapshotHistories(
   const accountIdsByPortfolio = new Map<string, Set<string>>();
   const allAccountIds = new Set<string>();
   for (const { key, portfolio } of portfolios) {
-    const records = await fetchPortfolioPositionRecords(
-      { apiKey, baseId },
-      [portfolio],
-    );
+    const records = await (
+      readPositions ??
+      ((credentials, selected) =>
+        fetchPortfolioPositionRecords(credentials, selected))
+    )({ apiKey, baseId }, [portfolio]);
     const accountIds = new Set(
       records.flatMap((record) => linkedRecordIds(record.fields.Account)),
     );
@@ -865,13 +928,13 @@ export async function readPortfolioSnapshotHistories(
 
   const safeMaxPoints = Math.max(1, Math.floor(maxPoints));
   const startDate = subtractDays(getTodayDate(timezone), safeMaxPoints - 1);
-  const { recordCount, snapshots } = await fetchAccountSnapshotPayloads(
+  const snapshots = await readCachedAccountSnapshots(
+    ctx,
+    userId,
     { apiKey, baseId },
+    allAccountIds,
     startDate,
   );
-  if (recordCount > 0 && snapshots.length === 0) {
-    throw new Error("Account snapshot rows contain invalid JSON");
-  }
 
   return new Map(
     [...accountIdsByPortfolio].map(([key, accountIds]) => {
@@ -895,30 +958,209 @@ export async function readPortfolioSnapshotHistories(
   );
 }
 
+async function fetchViewRecords(
+  credentials: PortfolioCredentials,
+  viewId: string,
+  stats?: LoadStats,
+): Promise<AirtableRecord[]> {
+  const params = new URLSearchParams();
+  params.set("view", viewId);
+  params.set("sort[0][field]", "Ticker");
+  params.set("sort[0][direction]", "asc");
+  return await fetchAirtableRecords({
+    apiKey: credentials.apiKey,
+    baseId: credentials.baseId,
+    table: POSITIONS_TABLE,
+    params,
+    stats,
+  });
+}
+
+function dedupeRecords(groups: AirtableRecord[][]): AirtableRecord[] {
+  return [
+    ...new Map(groups.flat().map((record) => [record.id, record])).values(),
+  ];
+}
+
+export type PositionsReader = (
+  credentials: PortfolioCredentials,
+  portfolios: PortfolioConfiguration[],
+) => Promise<AirtableRecord[]>;
+
+/** Views are read side by side; airtableFetch spaces the requests out. */
 async function fetchPortfolioPositionRecords(
   credentials: PortfolioCredentials,
   portfolios: PortfolioConfiguration[],
 ): Promise<AirtableRecord[]> {
-  const recordsById = new Map<string, AirtableRecord>();
-  for (const [index, portfolio] of portfolios.entries()) {
-    const params = new URLSearchParams();
-    params.set("view", portfolio.positionsViewId);
-    params.set("sort[0][field]", "Ticker");
-    params.set("sort[0][direction]", "asc");
-    const records = await fetchAirtableRecords({
-      apiKey: credentials.apiKey,
-      baseId: credentials.baseId,
-      table: POSITIONS_TABLE,
-      params,
-    });
-    for (const record of records) {
-      recordsById.set(record.id, record);
-    }
-    if (index < portfolios.length - 1) {
-      await new Promise((resolve) => setTimeout(resolve, AIRTABLE_THROTTLE_MS));
+  return dedupeRecords(
+    await Promise.all(
+      portfolios.map((portfolio) =>
+        fetchViewRecords(credentials, portfolio.positionsViewId),
+      ),
+    ),
+  );
+}
+
+/**
+ * A reader that asks Airtable for each view once, for a run that looks at the
+ * same portfolios several ways.
+ */
+export function createPositionsReader(): PositionsReader {
+  const views = new Map<string, Promise<AirtableRecord[]>>();
+  return async (credentials, portfolios) =>
+    dedupeRecords(
+      await Promise.all(
+        portfolios.map(({ positionsViewId }) => {
+          const key = `${credentials.baseId}/${positionsViewId}`;
+          let records = views.get(key);
+          if (!records) {
+            records = fetchViewRecords(credentials, positionsViewId);
+            views.set(key, records);
+            // A failed read is tried again by the next portfolio to need it.
+            records.catch(() => views.delete(key));
+          }
+          return records;
+        }),
+      ),
+    );
+}
+
+const POSITION_FIELDS = [
+  "Quantity",
+  "Ticker",
+  "Value",
+  "Cost Basis",
+  "Name",
+  "Target %",
+  "Account",
+] as const;
+
+function accountIdsOf(records: AirtableRecord[]): string[] {
+  return [
+    ...new Set(
+      records.flatMap((record) => linkedRecordIds(record.fields.Account)),
+    ),
+  ];
+}
+
+/** Reads views from Airtable and keeps them for the next load. */
+async function refreshViews(
+  ctx: ActionCtx,
+  userId: string,
+  credentials: PortfolioCredentials,
+  viewIds: string[],
+  stats?: LoadStats,
+): Promise<Map<string, AirtableRecord[]>> {
+  const fetchedAt = Date.now();
+  const views = await Promise.all(
+    viewIds.map(async (viewId) => {
+      const records = (await fetchViewRecords(credentials, viewId, stats)).map(
+        ({ id, createdTime, fields }): AirtableRecord => ({
+          id,
+          createdTime,
+          fields: Object.fromEntries(
+            POSITION_FIELDS.flatMap((name) =>
+              fields[name] === undefined ? [] : [[name, fields[name]]],
+            ),
+          ),
+        }),
+      );
+      const data = JSON.stringify(records);
+      const digest = await crypto.subtle.digest(
+        "SHA-256",
+        new TextEncoder().encode(data),
+      );
+      return {
+        viewId,
+        records,
+        data,
+        contentHash: Array.from(new Uint8Array(digest), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join(""),
+      };
+    }),
+  );
+  await ctx.runMutation(internal.portfolioPositionCache.storeViews, {
+    userId,
+    baseId: credentials.baseId,
+    fetchedAt,
+    views: views.map(({ viewId, records, data, contentHash }) => ({
+      viewId,
+      contentHash,
+      accountRecordIds: accountIdsOf(records),
+      data,
+    })),
+  });
+  return new Map(views.map(({ viewId, records }) => [viewId, records]));
+}
+
+/** Position records, from the cache where it is no older than `maxAgeMs`. */
+async function readCachedPositions(
+  ctx: ActionCtx,
+  userId: string,
+  credentials: PortfolioCredentials,
+  portfolios: PortfolioConfiguration[],
+  maxAgeMs: number,
+  stats?: LoadStats,
+): Promise<{ records: AirtableRecord[]; fetchedAt: number }> {
+  const now = Date.now();
+  const viewIds = [
+    ...new Set(portfolios.map((portfolio) => portfolio.positionsViewId)),
+  ];
+  const cached = await ctx.runQuery(internal.portfolioPositionCache.readViews, {
+    userId,
+    baseId: credentials.baseId,
+    viewIds,
+    fetchedSince: Math.max(0, now - maxAgeMs),
+    includeRecords: true,
+  });
+  const byView = new Map<string, AirtableRecord[]>();
+  let fetchedAt = now;
+  for (const view of cached) {
+    if (view.data === undefined) continue;
+    if (stats) stats.convexBytes += view.data.length;
+    byView.set(view.viewId, JSON.parse(view.data) as AirtableRecord[]);
+    fetchedAt = Math.min(fetchedAt, view.fetchedAt);
+  }
+  const missing = viewIds.filter((viewId) => !byView.has(viewId));
+  if (missing.length > 0) {
+    const fresh = await refreshViews(ctx, userId, credentials, missing, stats);
+    for (const [viewId, records] of fresh) byView.set(viewId, records);
+  }
+  return {
+    records: dedupeRecords(viewIds.map((viewId) => byView.get(viewId)!)),
+    fetchedAt,
+  };
+}
+
+/** The accounts the given portfolios hold positions in. */
+async function readPortfolioAccountIds(
+  ctx: ActionCtx,
+  userId: string,
+  credentials: PortfolioCredentials,
+  portfolios: PortfolioConfiguration[],
+  stats?: LoadStats,
+): Promise<Set<string>> {
+  const viewIds = [
+    ...new Set(portfolios.map((portfolio) => portfolio.positionsViewId)),
+  ];
+  const cached = await ctx.runQuery(internal.portfolioPositionCache.readViews, {
+    userId,
+    baseId: credentials.baseId,
+    viewIds,
+    fetchedSince: Date.now() - POSITION_ACCOUNTS_FRESH_MS,
+    includeRecords: false,
+  });
+  const known = new Set(cached.map((view) => view.viewId));
+  const missing = viewIds.filter((viewId) => !known.has(viewId));
+  const accountIds = new Set(cached.flatMap((view) => view.accountRecordIds));
+  if (missing.length > 0) {
+    const fresh = await refreshViews(ctx, userId, credentials, missing, stats);
+    for (const records of fresh.values()) {
+      for (const accountId of accountIdsOf(records)) accountIds.add(accountId);
     }
   }
-  return [...recordsById.values()];
+  return accountIds;
 }
 
 async function getCredential(
@@ -1105,9 +1347,158 @@ export const releaseSyncLeaseInternal = internalMutation({
   },
 });
 
+const loadClient = v.optional(v.union(v.literal("web"), v.literal("ios")));
+
+export const recordLoad = internalMutation({
+  args: {
+    userId: v.string(),
+    kind: v.union(v.literal("snapshot"), v.literal("history")),
+    client: v.union(v.literal("web"), v.literal("ios"), v.literal("unknown")),
+    portfolioIds: v.array(v.string()),
+    allPortfolios: v.boolean(),
+    startDate: v.optional(v.string()),
+    status: v.string(),
+    durationMs: v.number(),
+    airtableRequests: v.number(),
+    convexBytes: v.number(),
+    responseBytes: v.number(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await ctx.db.insert("portfolioLoads", { ...args, at: Date.now() });
+    return null;
+  },
+});
+
+/** Runs one load and records what it asked for and what it cost. */
+async function recordingLoad<
+  T extends { status: string },
+  Args extends PortfolioReadSelection & {
+    startDate?: string;
+    client?: "web" | "ios";
+  },
+>(
+  ctx: ActionCtx,
+  userId: string,
+  kind: "snapshot" | "history",
+  args: Args,
+  load: (
+    portfolios: PortfolioConfiguration[],
+    stats: LoadStats,
+  ) => Promise<T>,
+): Promise<T> {
+  const startedAt = Date.now();
+  const stats: LoadStats = { airtableRequests: 0, convexBytes: 0 };
+  const portfolios = await resolvePortfolioSelection(ctx, userId, args);
+  const result = await load(portfolios, stats);
+  try {
+    await ctx.runMutation(internal.portfolio.recordLoad, {
+      userId,
+      kind,
+      client: args.client ?? "unknown",
+      portfolioIds: portfolios.flatMap(({ id }) => (id ? [String(id)] : [])),
+      allPortfolios: args.allPortfolios ?? false,
+      ...(args.startDate ? { startDate: args.startDate } : {}),
+      status: result.status,
+      durationMs: Date.now() - startedAt,
+      ...stats,
+      responseBytes: JSON.stringify(result).length,
+    });
+  } catch (error) {
+    console.warn("Unable to record a portfolio load:", error);
+  }
+  return result;
+}
+
+const MAX_LOADS_READ = 500;
+
+/** Recent portfolio loads, newest first, for the MCP server. */
+export const listLoadsForMcp = internalQuery({
+  args: { userId: v.string(), since: v.number() },
+  returns: v.object({
+    portfolios: v.array(v.object({ id: v.string(), name: v.string() })),
+    loads: v.array(
+      v.object({
+        at: v.number(),
+        kind: v.string(),
+        client: v.string(),
+        portfolioIds: v.array(v.string()),
+        allPortfolios: v.boolean(),
+        startDate: v.optional(v.string()),
+        status: v.string(),
+        durationMs: v.number(),
+        airtableRequests: v.number(),
+        convexBytes: v.number(),
+        responseBytes: v.number(),
+      }),
+    ),
+    truncated: v.boolean(),
+  }),
+  handler: async (ctx, { userId, since }) => {
+    const [portfolios, loads] = await Promise.all([
+      ctx.db
+        .query("portfolios")
+        .withIndex("by_user", (q) => q.eq("userId", userId))
+        .take(20),
+      ctx.db
+        .query("portfolioLoads")
+        .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", since))
+        .order("desc")
+        .take(MAX_LOADS_READ + 1),
+    ]);
+    return {
+      portfolios: portfolios.map(({ _id, name }) => ({
+        id: String(_id),
+        name,
+      })),
+      loads: loads
+        .slice(0, MAX_LOADS_READ)
+        .map((load) => ({
+          at: load.at,
+          kind: load.kind,
+          client: load.client,
+          portfolioIds: load.portfolioIds,
+          allPortfolios: load.allPortfolios,
+          startDate: load.startDate,
+          status: load.status,
+          durationMs: load.durationMs,
+          airtableRequests: load.airtableRequests,
+          convexBytes: load.convexBytes,
+          responseBytes: load.responseBytes,
+        })),
+      truncated: loads.length > MAX_LOADS_READ,
+    };
+  },
+});
+
+export const cleanupLoads = internalMutation({
+  args: {},
+  returns: v.null(),
+  handler: async (ctx) => {
+    const old = await ctx.db
+      .query("portfolioLoads")
+      .withIndex("by_at", (q) =>
+        q.lt("at", Date.now() - LOAD_RECORD_DAYS * 86_400_000),
+      )
+      .take(1_000);
+    for (const load of old) await ctx.db.delete(load._id);
+    if (old.length === 1_000) {
+      await ctx.scheduler.runAfter(0, internal.portfolio.cleanupLoads, {});
+    }
+    return null;
+  },
+});
+
 export const getSnapshot = action({
   args: {
     includePriceStatus: v.optional(v.boolean()),
+    /**
+     * Answer from the last positions read however old they are, so a page has
+     * something to show at once. `positionsFetchedAt` says how old that is;
+     * callers follow up without this when it is not recent.
+     */
+    allowStale: v.optional(v.boolean()),
+    client: loadClient,
     portfolioId: v.optional(v.id("portfolios")),
     portfolioIds: v.optional(v.array(v.id("portfolios"))),
     allPortfolios: v.optional(v.boolean()),
@@ -1119,6 +1510,7 @@ export const getSnapshot = action({
       v.literal("airtable_error"),
     ),
     message: v.optional(v.string()),
+    positionsFetchedAt: v.optional(v.number()),
     holdings: v.array(
       v.object({
         id: v.string(),
@@ -1157,12 +1549,40 @@ export const getSnapshot = action({
       throw new Error("Not authenticated");
     }
 
-    const portfolios = await resolvePortfolioSelection(ctx, userId, args);
-    return await readPortfolioSnapshot(
+    return await recordingLoad(
       ctx,
       userId,
-      args.includePriceStatus ?? true,
-      portfolios,
+      "snapshot",
+      args,
+      async (portfolios, stats) => {
+        let positionsFetchedAt = Date.now();
+        const result = await readPortfolioSnapshot(
+          ctx,
+          userId,
+          args.includePriceStatus ?? true,
+          portfolios,
+          {
+            stats,
+            readPositions: async (credentials, selected) => {
+              const { records, fetchedAt } = await readCachedPositions(
+                ctx,
+                userId,
+                credentials,
+                selected,
+                args.allowStale ? Infinity : POSITIONS_FRESH_MS,
+                stats,
+              );
+              positionsFetchedAt = fetchedAt;
+              return records;
+            },
+          },
+        );
+        return {
+          ...result,
+          positionsFetchedAt:
+            result.status === "ok" ? positionsFetchedAt : undefined,
+        };
+      },
     );
   },
 });
@@ -1173,6 +1593,7 @@ export async function readPortfolioSnapshot(
   userId: string,
   _includePriceStatus: boolean | "recent" = false,
   selectedPortfolio?: PortfolioConfiguration | PortfolioConfiguration[] | null,
+  options: { readPositions?: PositionsReader; stats?: LoadStats } = {},
 ) {
   const [apiKey, baseId, portfolioSelection, timezone] = await Promise.all([
     getCredential(ctx, userId, portfolioCredentialTypes.airtableApiKey),
@@ -1210,10 +1631,9 @@ export async function readPortfolioSnapshot(
   }
 
   try {
-    const records = await fetchPortfolioPositionRecords(
-      { apiKey, baseId },
-      portfolios,
-    );
+    const records = await (
+      options.readPositions ?? fetchPortfolioPositionRecords
+    )({ apiKey, baseId }, portfolios);
 
     const accountRecordIds = new Set(
       records.flatMap((record) => linkedRecordIds(record.fields.Account)),
@@ -1225,9 +1645,13 @@ export async function readPortfolioSnapshot(
     const previousValuesByTicker = new Map<string, number>();
     if (_includePriceStatus && accountRecordIds.size > 0) {
       try {
-        const { snapshots } = await fetchAccountSnapshotPayloads(
+        const snapshots = await readCachedAccountSnapshots(
+          ctx,
+          userId,
           { apiKey, baseId },
+          accountRecordIds,
           subtractDays(getTodayDate(timezone), 14),
+          options.stats,
         );
         const completeDays = buildCompleteAccountSnapshotDays(
           snapshots,
@@ -1435,6 +1859,7 @@ async function loadSnapshotHistory(
   userId: string,
   portfolios: PortfolioConfiguration[],
   requestedStartDate?: string,
+  stats?: LoadStats,
 ) {
   const [apiKey, baseId] = await Promise.all([
     getCredential(ctx, userId, portfolioCredentialTypes.airtableApiKey),
@@ -1461,14 +1886,12 @@ async function loadSnapshotHistory(
     requestedStart < configuredStartDate ? configuredStartDate : requestedStart;
 
   try {
-    const positionRecords = await fetchPortfolioPositionRecords(
+    const accountRecordIds = await readPortfolioAccountIds(
+      ctx,
+      userId,
       { apiKey, baseId },
       portfolios,
-    );
-    const accountRecordIds = new Set(
-      positionRecords.flatMap((record) =>
-        linkedRecordIds(record.fields.Account),
-      ),
+      stats,
     );
     if (accountRecordIds.size === 0) {
       return {
@@ -1483,6 +1906,7 @@ async function loadSnapshotHistory(
       { apiKey, baseId },
       accountRecordIds,
       startDate,
+      stats,
     );
     const points = buildPortfolioSnapshotHistory(snapshots, accountRecordIds);
 
@@ -1515,8 +1939,61 @@ export const getSnapshotHistory = action({
     if (!userId) {
       throw new Error("Not authenticated");
     }
-    const portfolios = await resolvePortfolioSelection(ctx, userId, args);
-    return await loadSnapshotHistory(ctx, userId, portfolios, args.startDate);
+    return await recordingLoad(
+      ctx,
+      userId,
+      "history",
+      args,
+      (portfolios, stats) =>
+        loadSnapshotHistory(ctx, userId, portfolios, args.startDate, stats),
+    );
+  },
+});
+
+/**
+ * The same history as getSnapshotHistory in a form several times smaller,
+ * read with decodeHistory. getSnapshotHistory stays for phone builds that
+ * predate this.
+ */
+export const getCompactHistory = action({
+  args: {
+    startDate: v.optional(v.string()),
+    portfolioId: v.optional(v.id("portfolios")),
+    portfolioIds: v.optional(v.array(v.id("portfolios"))),
+    allPortfolios: v.optional(v.boolean()),
+    client: loadClient,
+  },
+  returns: v.object({
+    status: v.union(
+      v.literal("ok"),
+      v.literal("no_credentials"),
+      v.literal("airtable_error"),
+    ),
+    message: v.optional(v.string()),
+    startDate: v.union(v.string(), v.null()),
+    data: v.string(),
+  }),
+  handler: async (ctx, args) => {
+    const userId = await getAuthUserId(ctx);
+    if (!userId) {
+      throw new Error("Not authenticated");
+    }
+    return await recordingLoad(
+      ctx,
+      userId,
+      "history",
+      args,
+      async (portfolios, stats) => {
+        const { points, ...history } = await loadSnapshotHistory(
+          ctx,
+          userId,
+          portfolios,
+          args.startDate,
+          stats,
+        );
+        return { ...history, data: encodeHistory(points) };
+      },
+    );
   },
 });
 
@@ -1755,6 +2232,7 @@ async function performPortfolioSnapshotSync(
     "write_snapshots",
     async () => await upsertAccountSnapshots(credentials, payloads),
   );
+  await cacheSyncedSnapshots(ctx, userId, baseId, endDate, payloads);
   const synced = snapshots.created + snapshots.updated;
   return {
     success: true,
@@ -1803,9 +2281,10 @@ export async function syncPortfolioForUser(
         userId,
         lastSyncedAt: Date.now(),
       });
-      // The sync just wrote today's snapshots; the next read should see them.
-      await ctx.runMutation(internal.portfolioSnapshotCache.markStale, {
+      // The sync just repriced every Position; the next read should see that.
+      await ctx.runMutation(internal.portfolioPositionCache.expire, {
         userId,
+        fetchedAt: Date.now() - POSITIONS_FRESH_MS - 1,
       });
     }
     return result;
@@ -2063,6 +2542,57 @@ export const backfillSnapshots = internalAction({
   },
 });
 
+async function clearSnapshotCache(ctx: ActionCtx, userId: string) {
+  while (
+    await ctx.runMutation(internal.portfolioSnapshotCache.clearBatch, {
+      userId,
+    })
+  ) {
+    // Keep clearing until nothing is left.
+  }
+}
+
+/**
+ * Copies every account snapshot from Airtable into the cache. Started by the
+ * first read that finds no usable cache; reads go to Airtable until it is
+ * done. If it fails, a read starts it again once its lease runs out.
+ */
+export const buildSnapshotCache = internalAction({
+  args: { userId: v.string(), baseId: v.string(), startedAt: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { userId, baseId, startedAt }) => {
+    const apiKey = await getCredential(
+      ctx,
+      userId,
+      portfolioCredentialTypes.airtableApiKey,
+    );
+    if (!apiKey) return null;
+    const snapshots = await readSnapshotsFromAirtable(
+      { apiKey, baseId },
+      "0000-01-01",
+    );
+    // The build may have been replaced while Airtable was being read.
+    const owned = await ctx.runQuery(
+      internal.portfolioSnapshotCache.ownsBuild,
+      { userId, startedAt },
+    );
+    if (!owned) return null;
+    await clearSnapshotCache(ctx, userId);
+    for (const months of batchMonths(groupSnapshotsByMonth(snapshots))) {
+      await ctx.runMutation(internal.portfolioSnapshotCache.upsertMonths, {
+        userId,
+        months,
+      });
+    }
+    await ctx.runMutation(internal.portfolioSnapshotCache.finishBuild, {
+      userId,
+      startedAt,
+      cachedThrough: latestSnapshotDateOf(snapshots),
+    });
+    return null;
+  },
+});
+
 /**
  * Empties a user's snapshot history cache so the next read copies everything
  * from Airtable again. Run it after changing snapshots older than a few days
@@ -2072,13 +2602,8 @@ export const rebuildSnapshotCache = internalAction({
   args: { userId: v.string() },
   returns: v.null(),
   handler: async (ctx, { userId }) => {
-    while (
-      await ctx.runMutation(internal.portfolioSnapshotCache.clearBatch, {
-        userId,
-      })
-    ) {
-      // Keep clearing until nothing is left.
-    }
+    await ctx.runMutation(internal.portfolioSnapshotCache.reset, { userId });
+    await clearSnapshotCache(ctx, userId);
     return null;
   },
 });
